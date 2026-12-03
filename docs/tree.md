@@ -1,6 +1,6 @@
 # cern-opendata-mcp-server - Directory Structure
 
-Generated on: 2026-11-21 18:09:57
+Generated on: 2026-12-03 12:22:47
 
 ```text
 cern-opendata-mcp-server/
@@ -28,6 +28,7 @@ cern-opendata-mcp-server/
 │   ├── 0.2.x/
 │   ├── 0.3.x/
 │   ├── 0.4.x/
+│   ├── 0.5.x/
 │   └── template.md
 ├── docs/
 │   └── design.md

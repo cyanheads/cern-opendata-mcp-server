@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.5.0](changelog/0.5.x/0.5.0.md) — 2026-12-03 · ⚠️ Breaking
+
+Resolve CERN record aliases and match trigger path titles
+
 ## [0.4.0](changelog/0.4.x/0.4.0.md) — 2026-11-21 · ⚠️ Breaking
 
 CERN searches and file listings return larger pages, and records include published production steps and cross sections.
