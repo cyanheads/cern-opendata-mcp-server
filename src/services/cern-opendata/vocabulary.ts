@@ -551,7 +551,7 @@ export const REFERENCE_TABLES: readonly ReferenceTable[] = [
       {
         value: 'recid',
         meaning:
-          'Up to 12 digits (6004), optionally after a lowercase experiment prefix for newer records (atlas-160006). Taken in this form by cern_opendata_list_files, cern_opendata_get_analysis_env, cern_opendata_get_validated_runs and the cern-opendata://record/{recid} resource. cern_opendata_get_records ids also take recid:6004, https://opendata.cern.ch/record/6004 and the prefix in any case.',
+          'Up to 12 digits (6004), optionally after a lowercase experiment prefix (atlas-160006 or the legacy alias cms-6004). Taken in this form by cern_opendata_list_files, cern_opendata_get_analysis_env, cern_opendata_get_validated_runs and the cern-opendata://record/{recid} resource. cern_opendata_get_records ids also take recid:6004, https://opendata.cern.ch/record/6004 and the prefix in any case.',
       },
       {
         value: 'DOI',
@@ -561,7 +561,7 @@ export const REFERENCE_TABLES: readonly ReferenceTable[] = [
       {
         value: 'CMS dataset path',
         meaning:
-          '/Primary/Era/TIER, the exact record title, such as /DoubleMuParked/Run2012B-22Jan2013-v1/AOD. Taken by cern_opendata_get_records.',
+          '/Primary/Era/TIER, the exact record title, such as /DoubleMuParked/Run2012B-22Jan2013-v1/AOD. cern_opendata_get_records accepts it with or without the leading slash.',
       },
       {
         value: 'documentation slug',
@@ -576,7 +576,7 @@ export const REFERENCE_TABLES: readonly ReferenceTable[] = [
       {
         value: 'trigger path',
         meaning:
-          'HLT_IsoMu24 or AlCa_EcalPi0, or a prefix pattern HLT_IsoMu*. A trailing _v<n> is stripped, and a name without the HLT_ prefix is matched against record path names in the case given and also searched with HLT_ added. Taken by cern_opendata_search_trigger_paths.',
+          'HLT_IsoMu24 or AlCa_EcalPi0, or a prefix pattern HLT_IsoMu*. A trailing _v<n> is stripped. HLT_ path names match the title case-insensitively. Names without HLT_ also match the title as given, case-sensitively. Taken by cern_opendata_search_trigger_paths.',
       },
       {
         value: 'run period',

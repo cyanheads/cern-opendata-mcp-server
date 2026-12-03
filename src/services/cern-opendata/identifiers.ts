@@ -35,6 +35,15 @@ const RECORD_URL =
 const RECID_SPELLING = /^(?:([a-z]+)-)?(\d+)$/i;
 const DOI_PREFIX = /^(?:doi:\s*|https?:\/\/(?:dx\.)?doi\.org\/)/i;
 const DOC_URL = /^https?:\/\/opendata\.cern\.ch\/docs\/([^/?#]+)\/?(?:[?#].*)?$/i;
+const URL_SCHEME = /^[a-z][a-z0-9+.-]*:/i;
+
+/** Parse the possible legacy numeric alias behind a normalized prefixed recid. */
+export function recidAlias(recid: string): { experiment: string; recid: string } | undefined {
+  const parts = /^([a-z]{1,16})-(\d+)$/.exec(recid);
+  const [, experiment, numeric] = parts ?? [];
+  if (experiment && numeric) return { experiment, recid: numeric };
+  return undefined;
+}
 
 /**
  * Reduce a recid spelling: trim, strip a leading `recid:` (any case), reduce a
@@ -71,6 +80,10 @@ export function classifyIdentifier(input: string): ClassifiedId {
 
   const slug = (DOC_URL.exec(trimmed)?.[1] ?? trimmed).toLowerCase();
   if (DOC_SLUG_PATTERN.test(slug)) return { input, kind: 'doc_slug', value: slug };
+
+  if (!URL_SCHEME.test(trimmed) && CMS_DATASET_PATH_PATTERN.test(`/${trimmed}`)) {
+    return { input, kind: 'cms_dataset_path', value: `/${trimmed}` };
+  }
 
   return { input, kind: 'unrecognized', value: trimmed };
 }

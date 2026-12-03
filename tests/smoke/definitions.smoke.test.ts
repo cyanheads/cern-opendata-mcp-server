@@ -105,13 +105,13 @@ describe('definition smoke test', () => {
     },
   );
 
-  it('advertises clamped limits as positive integers without maxima and ids with a 100-item ceiling', () => {
+  it('advertises clamped limits as positive integers without maxima and ids with a 1,000-item ceiling', () => {
     const limits = allToolDefinitions.flatMap((tool) => {
       const { properties = {} } = z.toJSONSchema(tool.input, {
         io: 'input',
         unrepresentable: 'any',
       }) as AdvertisedInput;
-      if (tool.name === 'cern_opendata_get_records') expect(properties.ids?.maxItems).toBe(100);
+      if (tool.name === 'cern_opendata_get_records') expect(properties.ids?.maxItems).toBe(1_000);
       if (!properties.limit) return [];
       expect(properties.limit).toMatchObject({ type: 'integer', minimum: 1 });
       expect(JSON.stringify(properties.limit)).not.toContain('maximum');
@@ -139,6 +139,21 @@ describe('definition smoke test', () => {
           io: 'input',
           unrepresentable: 'any',
         }) as AdvertisedInput;
+        if (tool.name === 'cern_opendata_get_records') {
+          expect(properties.ids).toMatchObject({
+            maxItems: 100,
+            description: expect.stringContaining('up to 100,'),
+          });
+          const ids = Array.from({ length: 101 }, (_, i) => String(i + 1));
+          const result = await runToolContract(tool as never, { ids } as never);
+          expect(errorOf(result).data).toMatchObject({
+            reason: 'invalid_arguments',
+            issues: [{ code: 'too_big', maximum: 100, path: ['ids'] }],
+          });
+          expect(tool.input.parse({ ids: [...ids.slice(0, 100), ' 1 ', ''] })).toMatchObject({
+            ids: ids.slice(0, 100),
+          });
+        }
         if (!properties.limit) continue;
         const key = tool.name as keyof typeof LIMIT_CAPS;
         const cap = LIMIT_CAPS[key];

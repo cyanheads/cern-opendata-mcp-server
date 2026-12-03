@@ -82,8 +82,8 @@ const TITLE = 'High-Level\\ Trigger\\ path\\ information\\ ';
  */
 const anchored = (path: string) =>
   path.endsWith('*')
-    ? `title:${TITLE}${path} OR HLT_${path}`
-    : `title:"High-Level Trigger path information ${path}" OR title:${TITLE}${path}\\ \\(* OR HLT_${path}`;
+    ? `title:${TITLE}${path} OR title.tokens:hlt_${path.toLowerCase()}`
+    : `title:"High-Level Trigger path information ${path}" OR title:${TITLE}${path}\\ \\(* OR title.tokens:hlt_${path.toLowerCase()}`;
 
 /** `count` trigger path hits, recids from 7000. */
 const triggerHits = (count: number) =>
@@ -150,7 +150,7 @@ describe('cern_opendata_search_trigger_paths registration', () => {
 
   it('says where prescale factors are published, the rest of the description as it was', () => {
     expect(searchTriggerPaths.description).toBe(
-      'Look up CMS High-Level Trigger paths by exact name (HLT_IsoMu24) or prefix pattern (HLT_IsoMu*), optionally for one data-taking year. Paths outside the HLT_ family, such as AlCa_EcalPi0, DST_ and DQM_ paths, output modules and HLTriggerFinalPath, are found by their own names, in the case given. Each match is a per-year path record parsed into the primary datasets its title names, the first and last run the path was seen online, per-version run ranges, the L1 seed, and links to the HLT menu records. Covers CMS open data from 2011-2016. ' +
+      'Look up CMS High-Level Trigger paths by exact name (HLT_IsoMu24) or prefix pattern (HLT_IsoMu*) in the record title, optionally for one data-taking year. Paths outside the HLT_ family, such as AlCa_EcalPi0, DST_ and DQM_ paths, output modules and HLTriggerFinalPath, are found by their own names, in the case given. Each match is a per-year path record parsed into the primary datasets its title names, the first and last run the path was seen online, per-version run ranges, the L1 seed, and links to the HLT menu records. Covers CMS open data from 2011-2016. ' +
         'Prescale factors are not returned: each HLT menu record holds a configuration file (cern_opendata_list_files with a menu_recid) whose PrescaleService block lists the prescale in each column of every path it prescales (a path it leaves out has prescale 1), and the CMS luminosity records (collection CMS-Luminosity-Information) hold prescale files that log which column applied by run and luminosity section.',
     );
   });
@@ -168,7 +168,7 @@ describe('cern_opendata_search_trigger_paths registration', () => {
       'One primary dataset name.',
     );
     expect(searchTriggerPaths.enrichment?.effectiveQuery?.description).toBe(
-      'The query sent, after normalization (version suffix dropped): an HLT_ path as given; any other path as title clauses matching it as a record path name, OR HLT_ plus the path.',
+      'The query sent after removing a version suffix. HLT_ names use a lowercased title.tokens clause. Unprefixed names also use case-sensitive title clauses for the name as given.',
     );
   });
 
@@ -294,6 +294,47 @@ describe('cern_opendata_search_trigger_paths path input', () => {
 });
 
 describe('cern_opendata_search_trigger_paths on the wire', () => {
+  it('preserves a title match with a dataset suffix and an independent general-record fallback', async () => {
+    serve(searchBody([isoMu24Hit2011], { total: 1 }));
+    const matched = await run({ path: 'hlt_isomu24' });
+    expect(success(matched).triggers[0]).toMatchObject({
+      recid: '2561',
+      path: 'HLT_IsoMu24',
+      datasets: ['SingleMu'],
+    });
+    expect(textOf(matched)).toContain('### HLT_IsoMu24 (SingleMu dataset), 2011');
+    disposeInstalledService();
+
+    serve(emptySearchBody);
+    const empty = await run({ path: 'OR' });
+    expect(success(empty).notice).toContain('with query "OR" OR HLT_OR');
+    expect(textOf(empty, 1)).toContain('with query "OR" OR HLT_OR');
+  });
+
+  it('excludes HLT menu mentions before counting or paging trigger results', async () => {
+    const { http } = installService([
+      searchRoute((request) =>
+        jsonResponse(
+          new URL(request.url).searchParams.get('q') === 'title.tokens:hlt_hion2011_l1timingtest'
+            ? emptySearchBody
+            : searchBody([triggerHit('2000', 'AForHIOutput', 'HLT_HIon2011_L1TimingTest')], {
+                total: 76,
+              }),
+        ),
+      ),
+    ]);
+    const result = await run({ path: 'HLT_HIon2011_L1TimingTest', year: 2011, limit: 100 });
+    expect(success(result)).toMatchObject({
+      triggers: [],
+      totalCount: 0,
+      has_more: false,
+      effectiveQuery: 'title.tokens:hlt_hion2011_l1timingtest',
+    });
+    expect(textOf(result, 1)).toContain('title.tokens:hlt_hion2011_l1timingtest');
+    expect(paramsOf(http).get('year')).toBe('2011--2011');
+    expect(http.calls).toHaveLength(1);
+  });
+
   it('sends the fixed filters, the default size and page, and the path as the query', async () => {
     const { http } = serve(emptySearchBody);
     await run({ path: 'HLT_IsoMu24' });
@@ -301,7 +342,7 @@ describe('cern_opendata_search_trigger_paths on the wire', () => {
     const url = new URL(http.calls[0]?.request.url ?? '');
     expect(url.pathname).toBe('/api/records/');
     const params = url.searchParams;
-    expect(params.get('q')).toBe('HLT_IsoMu24');
+    expect(params.get('q')).toBe('title.tokens:hlt_isomu24');
     expect(params.getAll('type')).toEqual(['Supplementaries::Trigger']);
     expect(params.getAll('experiment')).toEqual(['CMS']);
     expect(params.get('sort')).toBe('bestmatch');
@@ -326,10 +367,10 @@ describe('cern_opendata_search_trigger_paths on the wire', () => {
   });
 
   it.each([
-    ['HLT_IsoMu24_v3', 'HLT_IsoMu24'],
-    ['HLT_IsoMu24_V3', 'HLT_IsoMu24'],
-    ['HLT_IsoMu24_v12', 'HLT_IsoMu24'],
-    ['HLT_IsoMu24_v*', 'HLT_IsoMu24'],
+    ['HLT_IsoMu24_v3', 'title.tokens:hlt_isomu24'],
+    ['HLT_IsoMu24_V3', 'title.tokens:hlt_isomu24'],
+    ['HLT_IsoMu24_v12', 'title.tokens:hlt_isomu24'],
+    ['HLT_IsoMu24_v*', 'title.tokens:hlt_isomu24'],
     ['isomu24_v1', anchored('isomu24')],
   ])('strips the version suffix of %j and searches %j', async (path, searched) => {
     const { http } = serve(emptySearchBody);
@@ -339,11 +380,11 @@ describe('cern_opendata_search_trigger_paths on the wire', () => {
   });
 
   it.each([
-    ['HLT_IsoMu24_v', 'HLT_IsoMu24_v'],
-    ['HLT_IsoMu24_va', 'HLT_IsoMu24_va'],
-    ['HLT_v3', 'HLT_v3'],
-    ['HLT_IsoMu24_v3_v4', 'HLT_IsoMu24_v3'],
-    ['HLT_IsoMu24v3', 'HLT_IsoMu24v3'],
+    ['HLT_IsoMu24_v', 'title.tokens:hlt_isomu24_v'],
+    ['HLT_IsoMu24_va', 'title.tokens:hlt_isomu24_va'],
+    ['HLT_v3', 'title.tokens:hlt_v3'],
+    ['HLT_IsoMu24_v3_v4', 'title.tokens:hlt_isomu24_v3'],
+    ['HLT_IsoMu24v3', 'title.tokens:hlt_isomu24v3'],
   ])('leaves %j alone or strips only one suffix: searches %j', async (path, searched) => {
     const { http } = serve(emptySearchBody);
     await run({ path });
@@ -353,12 +394,14 @@ describe('cern_opendata_search_trigger_paths on the wire', () => {
   it('echoes the normalized query as effectiveQuery', async () => {
     serve(emptySearchBody);
     expect(success(await run({ path: ' isomu24 ' })).effectiveQuery).toBe(anchored('isomu24'));
-    expect(success(await run({ path: 'HLT_IsoMu*' })).effectiveQuery).toBe('HLT_IsoMu*');
+    expect(success(await run({ path: 'HLT_IsoMu*' })).effectiveQuery).toBe(
+      'title.tokens:hlt_isomu*',
+    );
   });
 
-  it('echoes the path in the text trailer', async () => {
+  it('echoes the query in the text trailer', async () => {
     serve(emptySearchBody);
-    expect(textOf(await run({ path: 'IsoMu24' }), 1)).toContain('HLT_IsoMu24');
+    expect(textOf(await run({ path: 'IsoMu24' }), 1)).toContain('title.tokens:hlt_isomu24');
   });
 });
 
@@ -373,9 +416,9 @@ describe('cern_opendata_search_trigger_paths paths outside the HLT_ family', () 
     ['  isomu*', anchored('isomu*')],
     ['A', anchored('A')],
     ['A*', anchored('A*')],
-    ['HLT_IsoMu24', 'HLT_IsoMu24'],
-    ['hlt_isomu24', 'HLT_isomu24'],
-    ['HLT_IsoMu*', 'HLT_IsoMu*'],
+    ['HLT_IsoMu24', 'title.tokens:hlt_isomu24'],
+    ['hlt_isomu24', 'title.tokens:hlt_isomu24'],
+    ['HLT_IsoMu*', 'title.tokens:hlt_isomu*'],
   ])(
     'searches %j by its record titles and with HLT_ prepended, in one request: %j',
     async (path, query) => {
@@ -412,10 +455,10 @@ describe('cern_opendata_search_trigger_paths paths outside the HLT_ family', () 
     },
   );
 
-  it('sends HLT_OR as given, and suggests it as given', async () => {
+  it('scopes HLT_OR to titles and suggests the general-record term', async () => {
     const { http } = serve(emptySearchBody);
     const result = success(await run({ path: 'HLT_OR' }));
-    expect(paramsOf(http).get('q')).toBe('HLT_OR');
+    expect(paramsOf(http).get('q')).toBe('title.tokens:hlt_or');
     expect(result.notice).toContain('cern_opendata_search_records with query HLT_OR to search');
   });
 
@@ -479,7 +522,9 @@ describe('cern_opendata_search_trigger_paths paths outside the HLT_ family', () 
       expect(http.calls).toHaveLength(1);
       expect(paramsOf(http).get('q')).toBe(anchored(path));
       expect(result.effectiveQuery).toBe(anchored(path));
-      expect((paramsOf(http).get('q') ?? '').split(' OR ')).toContain(`HLT_${path}`);
+      expect((paramsOf(http).get('q') ?? '').split(' OR ')).toContain(
+        `title.tokens:hlt_${path.toLowerCase()}`,
+      );
     },
   );
 
@@ -493,19 +538,22 @@ describe('cern_opendata_search_trigger_paths paths outside the HLT_ family', () 
 
 describe('cern_opendata_search_trigger_paths anchors names outside the HLT_ family on the record title', () => {
   it.each([
-    ['AlCa_*', `title:${TITLE}AlCa_* OR HLT_AlCa_*`],
-    ['Jet*', `title:${TITLE}Jet* OR HLT_Jet*`],
+    ['AlCa_*', `title:${TITLE}AlCa_* OR title.tokens:hlt_alca_*`],
+    ['Jet*', `title:${TITLE}Jet* OR title.tokens:hlt_jet*`],
     [
       'AlCa_EcalPi0',
-      `title:"High-Level Trigger path information AlCa_EcalPi0" OR title:${TITLE}AlCa_EcalPi0\\ \\(* OR HLT_AlCa_EcalPi0`,
+      `title:"High-Level Trigger path information AlCa_EcalPi0" OR title:${TITLE}AlCa_EcalPi0\\ \\(* OR title.tokens:hlt_alca_ecalpi0`,
     ],
     [
       'IsoMu24_v3',
-      `title:"High-Level Trigger path information IsoMu24" OR title:${TITLE}IsoMu24\\ \\(* OR HLT_IsoMu24`,
+      `title:"High-Level Trigger path information IsoMu24" OR title:${TITLE}IsoMu24\\ \\(* OR title.tokens:hlt_isomu24`,
     ],
-    ['OR', `title:"High-Level Trigger path information OR" OR title:${TITLE}OR\\ \\(* OR HLT_OR`],
-    ['HLT_IsoMu*', 'HLT_IsoMu*'],
-    ['hlt_isomu24', 'HLT_isomu24'],
+    [
+      'OR',
+      `title:"High-Level Trigger path information OR" OR title:${TITLE}OR\\ \\(* OR title.tokens:hlt_or`,
+    ],
+    ['HLT_IsoMu*', 'title.tokens:hlt_isomu*'],
+    ['hlt_isomu24', 'title.tokens:hlt_isomu24'],
   ])('sends and echoes %j as %s', async (path, query) => {
     const { http } = serve(emptySearchBody);
     const result = success(await run({ path }));
@@ -513,7 +561,7 @@ describe('cern_opendata_search_trigger_paths anchors names outside the HLT_ fami
     expect(result.effectiveQuery).toBe(query);
   });
 
-  it('never sends a bare term: every clause is a title term or an HLT_ name', async () => {
+  it('never sends a bare term: every clause searches the title', async () => {
     for (const path of [
       'Jet*',
       'OR',
@@ -527,7 +575,7 @@ describe('cern_opendata_search_trigger_paths anchors names outside the HLT_ fami
       const { http } = serve(emptySearchBody);
       await run({ path });
       const clauses = (paramsOf(http).get('q') ?? '').split(' OR ');
-      expect(clauses.filter((clause) => !/^(?:title:|HLT_)/.test(clause))).toEqual([]);
+      expect(clauses.filter((clause) => !/^title(?:\.tokens)?:/.test(clause))).toEqual([]);
       disposeInstalledService();
     }
   });
@@ -607,7 +655,7 @@ describe('cern_opendata_search_trigger_paths advertised input schemas', () => {
   });
 });
 
-describe('cern_opendata_search_trigger_paths keeps every match the released path handling found', () => {
+describe('cern_opendata_search_trigger_paths preserves released HLT name normalization', () => {
   /**
    * The released path handling, frozen: trim, prepend HLT_ when missing or fix
    * its case, check the pattern, strip one version suffix. Returns the `q` it
@@ -648,15 +696,18 @@ describe('cern_opendata_search_trigger_paths keeps every match the released path
     '70Jet*',
     '3*',
     `HLT_${'a'.repeat(196)}`,
-  ])('%j is still accepted, and its query still holds the released one', async (path) => {
-    const released = releasedQuery(path);
-    expect(released).toBeDefined();
-    const { http } = serve(emptySearchBody);
-    expect((await run({ path })).isError).toBeFalsy();
-    const query = paramsOf(http).get('q') ?? '';
-    const forms = query.split(' OR ');
-    expect(forms).toContain(released);
-  });
+  ])(
+    '%j is still accepted, and its query contains the title-scoped released form',
+    async (path) => {
+      const released = releasedQuery(path);
+      expect(released).toBeDefined();
+      const { http } = serve(emptySearchBody);
+      expect((await run({ path })).isError).toBeFalsy();
+      const query = paramsOf(http).get('q') ?? '';
+      const forms = query.split(' OR ');
+      expect(forms).toContain(`title.tokens:${released?.toLowerCase()}`);
+    },
+  );
 });
 
 describe('cern_opendata_search_trigger_paths result: the three HLT_IsoMu24 records', () => {
@@ -828,7 +879,7 @@ describe('cern_opendata_search_trigger_paths enrichment and notices', () => {
       shown: 0,
       cap: 7,
       totalCount: 0,
-      effectiveQuery: 'HLT_Nope',
+      effectiveQuery: 'title.tokens:hlt_nope',
       triggers: [],
       has_more: false,
     });
@@ -872,7 +923,7 @@ describe('cern_opendata_search_trigger_paths enrichment and notices', () => {
       shown: 3,
       cap: 10,
       totalCount: 3,
-      effectiveQuery: 'HLT_IsoMu24',
+      effectiveQuery: 'title.tokens:hlt_isomu24',
       has_more: false,
     });
     expect(result).not.toHaveProperty('notice');
@@ -1431,6 +1482,29 @@ describe('cern_opendata_search_trigger_paths format', () => {
     );
     expect(text).toContain('### HLT_HT250_AlphaT0p55 (HT, HTMHT, HTMHTParked datasets), 2012');
     expect(text).toContain('**Datasets:** HT, HTMHT, HTMHTParked · **Portal:**');
+  });
+
+  it('renders the optional singular dataset independently of the datasets array', () => {
+    const output = searchTriggerPaths.output.parse({
+      page: 1,
+      has_more: false,
+      triggers: [
+        {
+          recid: '2561',
+          portal_url: 'https://opendata.cern.ch/record/2561',
+          dataset: 'SingleMu',
+          datasets: ['DoubleMu', 'DoubleMuParked'],
+          parsed: false,
+          versions: [],
+        },
+      ],
+    });
+    expect(searchTriggerPaths.format?.(output)?.[0]).toMatchObject({
+      type: 'text',
+      text: expect.stringContaining(
+        '**Dataset:** SingleMu · **Datasets:** DoubleMu, DoubleMuParked',
+      ),
+    });
   });
 
   it('keeps empty dataset names out of both surfaces', async () => {

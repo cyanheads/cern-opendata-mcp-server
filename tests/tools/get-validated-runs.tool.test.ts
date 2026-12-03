@@ -229,6 +229,23 @@ describe('cern_opendata_get_validated_runs input', () => {
     expect(textOf(result)).toContain('## Validated runs: list cms-94001 (full)');
   });
 
+  it('selects a validated-run list through its verified alias and reads the canonical file', async () => {
+    const { http } = serve({
+      records: { '1002': hit(1002, { recid: '1002', experiment: ['CMS'] }) },
+    });
+    const result = await run({ recid: 'cms-1002' });
+    expect(success(result).list?.recid).toBe('1002');
+    expect(requestsOf(http).at(-1)).toBe(`/record/1002/files/${KEY_1002}`);
+    expect(textOf(result)).toContain('## Validated runs: list 1002 (full)');
+  });
+
+  it('uses the canonical dataset recid after an alias lookup', async () => {
+    serve({ records: { '6004': collisionDatasetHit } });
+    const result = await run({ recid: 'cms-6004' });
+    expect(success(result).dataset?.recid).toBe('6004');
+    expect(textOf(result)).toContain('**Dataset:** 6004:');
+  });
+
   it.each([
     ['abc'],
     ['60o4'],
@@ -919,6 +936,89 @@ describe('cern_opendata_get_validated_runs dataset run bounds', () => {
 });
 
 describe('cern_opendata_get_validated_runs run period', () => {
+  it('keeps list-recid and single-period selection free of a period-scope notice', async () => {
+    serve({
+      specs: [{ recid: '77', key: 'a.json', periods: ['Run2099Z'] }],
+      files: { '77': { '5': [[1, 2]] } },
+    });
+    const result = success(await run({ run_period: 'Run2099Z' }));
+    const byList = success(await run({ recid: '77' }));
+    expect(result).toEqual(byList);
+    expect(result.runs).toHaveLength(1);
+    expect(result.notice).toBeUndefined();
+  });
+
+  it.each([
+    [{}, undefined, [190456, 193834, 198049], 'No run bounds were applied.'],
+    [
+      { run_min: 193834 },
+      { run_min: 193834, source: 'input' },
+      [193834, 198049],
+      'Runs are filtered from 193834 onward.',
+    ],
+    [
+      { run_max: 193834 },
+      { run_max: 193834, source: 'input' },
+      [190456, 193834],
+      'Runs are filtered through 193834.',
+    ],
+    [
+      { run_min: 193834, run_max: 193834 },
+      { run_min: 193834, run_max: 193834, source: 'input' },
+      [193834],
+      'Runs are filtered from 193834 through 193834.',
+    ],
+  ])(
+    'explains the scope of a period-selected list with bounds %j',
+    async (input, bounds, runs, scope) => {
+      const { http } = serve({
+        files: { '1002': { '190456': [[1, 2]], '193834': [[3, 4]], '198049': [[5, 6]] } },
+      });
+      const response = await run({ run_period: '2012b', ...input });
+      const result = success(response);
+      expect(result.list).toMatchObject({
+        recid: '1002',
+        run_periods: ['Run2012A', 'Run2012B', 'Run2012C', 'Run2012D'],
+      });
+      expect(result.summary).toEqual({
+        run_count: 3,
+        lumi_section_count: 6,
+        first_run: 190456,
+        last_run: 198049,
+      });
+      expect(result.run_bounds).toEqual(bounds);
+      expect(result.runs.map(({ run }) => run)).toEqual(runs);
+      expect(result.totalCount).toBe(runs.length);
+      expect(http.calls).toHaveLength(2);
+
+      expect(result.notice).toContain(
+        'Run period Run2012B selected list 1002, which covers Run2012A, Run2012B, Run2012C, Run2012D.',
+      );
+      expect(result.notice).toContain(scope);
+      expect(result.notice).toContain('dataset recid');
+      expect(textOf(response, 1)).toContain(result.notice);
+    },
+  );
+
+  it('keeps the period scope through paged continuation and an empty range', async () => {
+    serve({
+      files: { '1002': { '190456': [[1, 2]], '193834': [[3, 4]], '198049': [[5, 6]] } },
+    });
+    const first = success(await run({ run_period: 'Run2012B', run_max: 193834, limit: 1 }));
+    expect(first.notice).toContain('Run period Run2012B selected list 1002');
+    expect(first.notice).toContain('with run_min set to 193834 and run_max set to 193834');
+    const second = success(
+      await run({ run_period: 'Run2012B', run_min: 193834, run_max: 193834, limit: 1 }),
+    );
+    expect(second.runs.map(({ run }) => run)).toEqual([193834]);
+    expect(second.notice).toContain('Run period Run2012B selected list 1002');
+    expect(second.truncated).toBe(false);
+    const empty = success(await run({ run_period: 'Run2012B', run_min: 300000 }));
+    expect(empty.runs).toEqual([]);
+    expect(empty.notice).toContain('Run period Run2012B selected list 1002');
+    expect(empty.notice).toContain('No run of list 1002 falls in');
+  });
+
   it.each([['Run2012B'], ['run2012b'], ['RUN2012B'], ['2012B'], ['2012b'], ['  Run2012B  ']])(
     'selects list 1002 for the period %j',
     async (runPeriod) => {
@@ -934,7 +1034,7 @@ describe('cern_opendata_get_validated_runs run period', () => {
     serve();
     const result = success(await run({ run_period: 'Run2012B', variant: 'muons_only' }));
     expect(result.list).toMatchObject({ recid: '1005', variant: 'muons_only' });
-    expect(result).not.toHaveProperty('notice');
+    expect(result.notice).toContain('Run period Run2012B selected list 1005');
   });
 
   it('echoes the period as the lists spell it, not as the caller typed it', async () => {

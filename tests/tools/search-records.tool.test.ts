@@ -1358,6 +1358,39 @@ describe('cern_opendata_search_records limit', () => {
 });
 
 describe('cern_opendata_search_records result', () => {
+  it('exposes published entry counts independently of event counts in data and text', async () => {
+    serve(
+      searchBody([
+        hit('12100', { recid: '12100', distribution: { number_entries: 22_554_294 } }),
+        hit('atlas-160006', {
+          recid: 'atlas-160006',
+          distribution: { number_entries: 10_955_247_202 },
+        }),
+        hit('12101', { recid: '12101', distribution: { number_entries: 0, number_events: 0 } }),
+        collisionDatasetHit,
+        sparseHit,
+      ]),
+    );
+    const result = await run({});
+    const { hits } = success(result);
+    expect(hits[0]?.number_entries).toBe(22_554_294);
+    expect(hits[1]?.number_entries).toBe(10_955_247_202);
+    expect(hits[0]).not.toHaveProperty('number_events');
+    expect(hits[1]).not.toHaveProperty('number_events');
+    expect(hits[2]).toMatchObject({ number_entries: 0, number_events: 0 });
+    expect(hits[3]?.number_events).toBe(29_308_627);
+    expect(hits[3]).not.toHaveProperty('number_entries');
+    expect(hits[4]).not.toHaveProperty('number_entries');
+    expect(hits[4]).not.toHaveProperty('number_events');
+    const text = textOf(result);
+    expect(text.match(/\*\*entries:\*\* \d+/g)).toEqual([
+      '**entries:** 22554294',
+      '**entries:** 10955247202',
+      '**entries:** 0',
+    ]);
+    expect(text.match(/\*\*events:\*\* \d+/g)).toEqual(['**events:** 0', '**events:** 29308627']);
+  });
+
   it('maps hits compactly, omitting absent fields and never defaulting them', async () => {
     serve(searchBody([collisionDatasetHit, sparseHit, docHit, newsHit], { total: 4 }));
     const { hits } = success(await run({}));

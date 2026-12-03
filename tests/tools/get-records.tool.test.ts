@@ -130,14 +130,14 @@ describe('cern_opendata_get_records registration', () => {
     }
   });
 
-  it('advertises up to 100 ids and the 20-id lookup cap', () => {
+  it('advertises up to 1,000 ids and the 20-id lookup cap', () => {
     const input = z.toJSONSchema(getRecords.input, { io: 'input', unrepresentable: 'any' }) as {
       properties: Record<string, { description?: string; maxItems?: number }>;
     };
     expect(input.properties.ids).toMatchObject({
-      maxItems: 100,
+      maxItems: 1_000,
       description:
-        'Identifiers to resolve: up to 100, of which the first 20 distinct are looked up and the rest returned under deferred. Forms may be mixed; exact duplicates collapse.',
+        'Identifiers to resolve: up to 1000, of which the first 20 distinct are looked up and the rest returned under deferred. Forms may be mixed; exact duplicates collapse.',
     });
     const output = z.toJSONSchema(getRecords.output, { unrepresentable: 'any' }) as {
       properties: Record<string, { description?: string }>;
@@ -173,25 +173,28 @@ describe('cern_opendata_get_records input', () => {
     ]);
     expect(getRecords.input.parse({ ids: '[]' }).ids).toEqual(['[]']);
     expect(getRecords.input.parse({ ids: '[6004,6030]' }).ids).toEqual(['[6004', '6030]']);
-    const over = Array.from({ length: 101 }, (_, i) => String(i + 1));
+    const over = Array.from({ length: 1_001 }, (_, i) => String(i + 1));
     const issues = getRecords.input.safeParse({ ids: over }).error?.issues;
     expect(issues).toHaveLength(1);
     expect(getRecords.input.safeParse({ ids: JSON.stringify(over) }).error?.issues).toEqual(issues);
   });
 
-  it('accepts up to 100 distinct ids, counting them after exact duplicates collapse', () => {
-    const distinct = Array.from({ length: 100 }, (_, i) => String(1000 + i));
+  it('accepts up to 1,000 distinct ids, counting them after exact duplicates collapse', () => {
+    const distinct = Array.from({ length: 1_000 }, (_, i) => String(1000 + i));
     expect(getRecords.input.parse({ ids: distinct }).ids).toEqual(distinct);
-    const repeated = Array.from({ length: 120 }, (_, i) => String(1000 + (i % 20)));
+    const repeated = Array.from({ length: 1_200 }, (_, i) => String(1000 + (i % 20)));
     expect(getRecords.input.parse({ ids: repeated }).ids).toEqual(distinct.slice(0, 20));
     expect(getRecords.input.parse({ ids: repeated.join(',') }).ids).toEqual(distinct.slice(0, 20));
+    expect(getRecords.input.parse({ ids: JSON.stringify(repeated) }).ids).toEqual(
+      distinct.slice(0, 20),
+    );
   });
 
-  it('fails 150 distinct ids with one too_big issue naming the 100 ceiling', () => {
-    const ids = Array.from({ length: 150 }, (_, i) => String(1000 + i));
+  it('fails 1,001 distinct ids with one too_big issue naming the 1,000 ceiling', () => {
+    const ids = Array.from({ length: 1_001 }, (_, i) => String(1000 + i));
     const issues = getRecords.input.safeParse({ ids }).error?.issues;
     expect(issues).toHaveLength(1);
-    expect(issues?.[0]).toMatchObject({ code: 'too_big', maximum: 100, path: ['ids'] });
+    expect(issues?.[0]).toMatchObject({ code: 'too_big', maximum: 1_000, path: ['ids'] });
   });
 
   it('drops blank elements and exact duplicates, keeping order', () => {
@@ -219,7 +222,10 @@ describe('cern_opendata_get_records input', () => {
     ['an empty string', { ids: '' }],
     ['only blanks', { ids: [' ', ''] }],
     ['only separators', { ids: ' , , ' }],
-    ['more than 100 distinct ids', { ids: Array.from({ length: 101 }, (_, i) => String(i + 1)) }],
+    [
+      'more than 1,000 distinct ids',
+      { ids: Array.from({ length: 1_001 }, (_, i) => String(i + 1)) },
+    ],
     ['an id over 500 characters', { ids: ['1'.repeat(501)] }],
   ])('rejects %s as invalid arguments before any request', async (_name, input) => {
     const { http } = servePool([]);
@@ -240,7 +246,7 @@ describe('cern_opendata_get_records input', () => {
     const result = await runToolContract(getRecords, input as never);
     expect(errorOf(result).code).toBe(JsonRpcErrorCode.InvalidParams);
     expect(errorOf(result).message).toContain(
-      'ids: At least one identifier is required (a recid, DOI, CMS dataset path or documentation slug, up to 100); cern_opendata_search_records finds them.',
+      'ids: At least one identifier is required (a recid, DOI, CMS dataset path or documentation slug); cern_opendata_search_records finds them.',
     );
     expect(textOf(result)).toContain('cern_opendata_search_records finds them');
     expect(http.calls).toHaveLength(0);
@@ -258,6 +264,16 @@ describe('cern_opendata_get_records input', () => {
 });
 
 describe('cern_opendata_get_records ids past the first 20', () => {
+  it('rejects an overlength deferred identifier before making any lookup', async () => {
+    const { http } = servePool([]);
+    const result = await run([...recids(1000, 20), 'x'.repeat(501)]);
+    expect(errorOf(result).data).toMatchObject({
+      reason: 'invalid_arguments',
+      issues: [{ code: 'too_big', maximum: 500, path: ['ids', 20] }],
+    });
+    expect(http.calls).toHaveLength(0);
+  });
+
   const recids = (from: number, count: number) =>
     Array.from({ length: count }, (_, i) => String(from + i));
   const unreadNotice = (n: number) =>
@@ -330,6 +346,47 @@ describe('cern_opendata_get_records ids past the first 20', () => {
     expect(http.calls).toHaveLength(1);
   });
 
+  it('serves 1,000 distinct ids in order by repeatedly passing back the complete unread tail', async () => {
+    const { http } = servePool([]);
+    const ids = Array.from({ length: 1_000 }, (_, i) => `unknown identifier ${i}`);
+    let unread = ids;
+    for (const offset of [0, 20]) {
+      const result = await run(unread);
+      const data = success(result);
+      expect(data.records).toEqual([]);
+      expect(data.missing.map((entry) => entry.input)).toEqual(ids.slice(offset, offset + 20));
+      expect(data.deferred).toEqual(ids.slice(offset + 20));
+      const tail = textOf(result).split('## Deferred\n')[1];
+      expect(tail?.split('\n')).toEqual(data.deferred.map((id) => `- ${inline(id)}`));
+      unread = data.deferred;
+    }
+    const lookedUp: string[] = [];
+    const observed: number[] = [];
+    while (unread.length > 0) {
+      const ctx = createMockContext({ errors: getRecords.errors });
+      const info = vi.spyOn(ctx.log, 'info');
+      const data = await getRecords.handler(getRecords.input.parse({ ids: unread }), ctx);
+      const observations = info.mock.calls.filter(
+        ([message]) => message === 'Oversized ID batch deferred',
+      );
+      if (observations.length > 0) {
+        expect(observations).toEqual([
+          [
+            'Oversized ID batch deferred',
+            { field: 'ids', requested: unread.length, looked_up: 20 },
+          ],
+        ]);
+        observed.push(unread.length);
+      }
+      lookedUp.push(...data.missing.map((entry) => entry.input));
+      expect(data.deferred).toEqual(unread.slice(20));
+      unread = data.deferred;
+    }
+    expect(lookedUp).toEqual(ids.slice(40));
+    expect(observed).toEqual(Array.from({ length: 43 }, (_, i) => 960 - i * 20));
+    expect(http.calls).toHaveLength(0);
+  });
+
   it('words one id past the first 20 in the singular', async () => {
     servePool(syntheticHits(21, 1000));
     const data = success(await run(recids(1000, 21)));
@@ -363,6 +420,20 @@ describe('cern_opendata_get_records ids past the first 20', () => {
 });
 
 describe('cern_opendata_get_records lookup on the wire', () => {
+  it.each([
+    ['12100', 22_554_294],
+    ['atlas-160006', 10_955_247_202],
+    ['12101', 0],
+  ])('exposes the stated entry count for %s on both surfaces', async (recid, entries) => {
+    servePool([hit(recid, { recid, distribution: { number_entries: entries } })]);
+    const result = await run([recid]);
+    expect(success(result).records[0]?.distribution).toEqual({
+      formats: [],
+      number_entries: entries,
+    });
+    expect(textOf(result)).toContain(`**Entries:** ${entries}`);
+  });
+
   it('resolves every identifier form in one search with the documented parameters', async () => {
     const { http } = servePool([collisionDatasetHit]);
     await run(['6004', DOI, PATH, 'cms-guide-docker']);

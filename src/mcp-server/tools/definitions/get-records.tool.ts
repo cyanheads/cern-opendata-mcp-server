@@ -1,5 +1,5 @@
 /**
- * @fileoverview cern_opendata_get_records — resolve the first 20 of up to 100
+ * @fileoverview cern_opendata_get_records — resolve the first 20 of up to 1,000
  * identifiers (recid, DOI, CMS dataset path, documentation slug) to full record
  * metadata with license and citation, in one portal search. Ids past the
  * 20th are deferred unread. `body_offset` reads a long doc body slice by slice.
@@ -10,6 +10,8 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { ATTR_MCP_TOOL_NAME, createCounter } from '@cyanheads/mcp-ts-core/utils';
+import { getServerConfig } from '@/config/server-config.js';
 import { RecordSchema, renderRecordType } from '@/mcp-server/record-schema.js';
 import { getCernOpenDataService } from '@/services/cern-opendata/cern-opendata-service.js';
 import { type ClassifiedId, classifyIdentifier } from '@/services/cern-opendata/identifiers.js';
@@ -33,11 +35,19 @@ import { renderCrossSection, renderMethodologySteps } from '../render-production
 
 const INTERPRETED_AS = ['recid', 'doi', 'cms_dataset_path', 'doc_slug', 'unrecognized'] as const;
 
-/** The most ids `ids` accepts, counted after exact duplicates collapse. */
-const IDS_CEILING = 100;
+const STRICT_IDS_CEILING = 100;
+const PERMISSIVE_IDS_CEILING = 1_000;
+const idsCeiling = () =>
+  getServerConfig().clampLimits ? PERMISSIVE_IDS_CEILING : STRICT_IDS_CEILING;
 
 /** The ids one call looks up; the rest are deferred unread (Decision 56). */
 const LOOKUP_CAP = 20;
+
+const oversizedIdsDeferred = createCounter(
+  'mcp.input.ids_deferred',
+  'Record lookup calls deferring identifiers from large batches',
+  '{calls}',
+);
 
 type RecordOut = z.infer<typeof RecordSchema>;
 
@@ -154,7 +164,7 @@ function renderRecord(record: RecordOut): string {
   if (record.distribution) {
     const d = record.distribution;
     lines.push(
-      `**Formats:** ${inlineList(d.formats)} · **Events:** ${inlineOrNA(d.number_events)} · **Files:** ${inlineOrNA(d.number_files)} · **Size:** ${d.size_in_bytes === undefined ? NOT_AVAILABLE : countOf(d.size_in_bytes, 'byte')}`,
+      `**Formats:** ${inlineList(d.formats)}${d.number_entries === undefined ? '' : ` · **Entries:** ${d.number_entries}`} · **Events:** ${inlineOrNA(d.number_events)} · **Files:** ${inlineOrNA(d.number_files)} · **Size:** ${d.size_in_bytes === undefined ? NOT_AVAILABLE : countOf(d.size_in_bytes, 'byte')}`,
     );
   }
   if (record.cross_section) lines.push(renderCrossSection(record.cross_section));
@@ -315,17 +325,19 @@ export const getRecords = tool('cern_opendata_get_records', {
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     ids: requiredListInput(
-      IDS_CEILING,
+      idsCeiling,
       z
         .string()
         .max(500)
         .describe(
-          'One identifier: a recid (6004 or atlas-160006, recid:6004 or a portal record URL), a DOI (10.7483/OPENDATA.CMS.YLIC.86ZZ, doi:… or a doi.org URL), a CMS dataset path (/DoubleMuParked/Run2012B-22Jan2013-v1/AOD) or a documentation slug (cms-guide-docker or its portal URL).',
+          'One identifier: a recid (6004 or atlas-160006, recid:6004 or a portal record URL), a DOI (10.7483/OPENDATA.CMS.YLIC.86ZZ, doi:… or a doi.org URL), a CMS dataset path (/DoubleMuParked/Run2012B-22Jan2013-v1/AOD, with optional leading slash) or a documentation slug (cms-guide-docker or its portal URL).',
         ),
-      'At least one identifier is required (a recid, DOI, CMS dataset path or documentation slug, up to 100); cern_opendata_search_records finds them.',
-    ).describe(
-      'Identifiers to resolve: up to 100, of which the first 20 distinct are looked up and the rest returned under deferred. Forms may be mixed; exact duplicates collapse.',
-    ),
+      'At least one identifier is required (a recid, DOI, CMS dataset path or documentation slug); cern_opendata_search_records finds them.',
+    ).meta({
+      get description() {
+        return `Identifiers to resolve: up to ${idsCeiling()}, of which the first ${LOOKUP_CAP} distinct are looked up and the rest returned under deferred. Forms may be mixed; exact duplicates collapse.`;
+      },
+    }),
     body_offset: blankAsUnset(z.number().int().min(0).default(0)).describe(
       "With exactly one documentation or news id: where its body slice starts, in characters (UTF-16 code units), usually the body_next_offset an earlier call returned. 0 (the default) is the body's start and is accepted with any ids; above 0 needs exactly one id.",
     ),
@@ -436,6 +448,18 @@ export const getRecords = tool('cern_opendata_get_records', {
     }));
     const notice = responseNotice(resolved, unread.length);
     if (notice) ctx.enrich.notice(notice);
+
+    if (input.ids.length > STRICT_IDS_CEILING) {
+      ctx.log.info('Oversized ID batch deferred', {
+        field: 'ids',
+        requested: input.ids.length,
+        looked_up: classified.length,
+      });
+      oversizedIdsDeferred.add(1, {
+        [ATTR_MCP_TOOL_NAME]: 'cern_opendata_get_records',
+        'mcp.input.field': 'ids',
+      });
+    }
 
     ctx.log.info('Records resolved', {
       requested: input.ids.length,

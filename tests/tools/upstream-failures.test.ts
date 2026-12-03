@@ -30,14 +30,15 @@ import {
   jsonResponse,
   oversizedResponse,
   portalRoute,
+  recordBody,
   SYNTAX_ERROR_BODY,
 } from '../fixtures/cern-opendata-upstream.js';
 
 const MiB = 1024 * 1024;
 
 interface Target {
-  /** The body a healthy upstream answers with. */
-  healthy: unknown;
+  /** The body a healthy upstream answers the request with. */
+  healthy: (request: Request) => unknown;
   /** Input number `n`: a distinct upstream request each time (no cache hits). */
   input: (n: number) => unknown;
   /** Byte ceiling of the route the tool reads. */
@@ -57,7 +58,7 @@ const TARGETS: Target[] = [
     name: 'search_records',
     tool: 'cern_opendata_search_records',
     route: searchRoute,
-    healthy: emptySearchBody,
+    healthy: () => emptySearchBody,
     limitBytes: 64 * MiB,
     input: (n) => ({ query: `q${n}` }),
   },
@@ -65,7 +66,7 @@ const TARGETS: Target[] = [
     name: 'get_records',
     tool: 'cern_opendata_get_records',
     route: searchRoute,
-    healthy: emptySearchBody,
+    healthy: () => emptySearchBody,
     limitBytes: 64 * MiB,
     input: (n) => ({ ids: [String(1000 + n)] }),
   },
@@ -73,7 +74,11 @@ const TARGETS: Target[] = [
     name: 'list_files',
     tool: 'cern_opendata_list_files',
     route: recordRoute,
-    healthy: filesRecordBody,
+    healthy: (request) =>
+      recordBody({
+        ...filesRecordBody.metadata,
+        recid: new URL(request.url).pathname.slice('/api/records/'.length),
+      }),
     limitBytes: 32 * MiB,
     input: (n) => ({ recid: String(1000 + n) }),
   },
@@ -128,7 +133,9 @@ describe.each(TARGETS)('$name: upstream failures on the wire', (target) => {
   });
 
   it('sheds the 51st request inside a minute as rate_limited before any request', async () => {
-    const { http } = installService([target.route(() => jsonResponse(target.healthy))]);
+    const { http } = installService([
+      target.route((request) => jsonResponse(target.healthy(request))),
+    ]);
     for (let n = 0; n < 50; n++) {
       expect((await call(target, n)).isError, `call ${n}`).toBeFalsy();
     }
@@ -153,8 +160,10 @@ describe.each(TARGETS)('$name: upstream failures on the wire', (target) => {
   it('recovers when a 502 is followed by a healthy answer', async () => {
     let calls = 0;
     const { http } = installService([
-      target.route(() =>
-        ++calls === 1 ? new Response('bad gateway', { status: 502 }) : jsonResponse(target.healthy),
+      target.route((request) =>
+        ++calls === 1
+          ? new Response('bad gateway', { status: 502 })
+          : jsonResponse(target.healthy(request)),
       ),
     ]);
     const result = await settled(target);
@@ -235,7 +244,9 @@ describe.each(TARGETS)('$name: upstream failures on the wire', (target) => {
   });
 
   it('reports a cancelled call as RequestCancelled without a request', async () => {
-    const { http } = installService([target.route(() => jsonResponse(target.healthy))]);
+    const { http } = installService([
+      target.route((request) => jsonResponse(target.healthy(request))),
+    ]);
     const controller = new AbortController();
     controller.abort(new Error('client left'));
     const result = await settled(target, 0, controller.signal);

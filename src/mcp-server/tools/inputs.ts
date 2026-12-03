@@ -107,6 +107,8 @@ function splitList(value: unknown, max: number, itemMax: number, options: ListOp
     return value;
   }
   const out: unknown[] = [];
+  const seen = new Set<string>();
+  let previous: string | undefined;
   for (let i = 0; i < items.length; i++) {
     if (out.length > max) break;
     const raw = items[i];
@@ -128,11 +130,16 @@ function splitList(value: unknown, max: number, itemMax: number, options: ListOp
       item = `${item},${next}`;
       i++;
     }
+    // Adjacent identical values need neither another trim nor another lookup.
+    if (!options.canonicalize && item === previous) continue;
+    previous = item;
     const trimmed = item.trim();
     if (trimmed === '') continue;
     const kept =
       options.canonicalize && trimmed.length <= itemMax ? options.canonicalize(trimmed) : trimmed;
-    if (!out.includes(kept)) out.push(kept);
+    if (seen.has(kept)) continue;
+    seen.add(kept);
+    out.push(kept);
   }
   return out.length > 0 ? out : undefined;
 }
@@ -160,18 +167,33 @@ export function listInput(max: number, element: z.ZodString, options: ListOption
  * rather than as a missing value.
  */
 export function requiredListInput(
-  max: number,
+  max: number | (() => number),
   element: z.ZodString,
   emptyMessage = 'At least one value is required.',
 ) {
   const itemMax = lengthCap(element);
-  return z.preprocess(
-    (value) =>
-      typeof value === 'string' || Array.isArray(value)
-        ? (splitList(value, max, itemMax, {}) ?? [])
-        : value,
-    z.array(element).min(1, emptyMessage).max(max),
-  );
+  const maxItems = typeof max === 'number' ? () => max : max;
+  const list = z.array(element).min(1, emptyMessage);
+  return z
+    .preprocess(
+      (value) =>
+        typeof value === 'string' || Array.isArray(value)
+          ? (splitList(value, maxItems(), itemMax, {}) ?? [])
+          : value,
+      typeof max === 'number'
+        ? list.max(max)
+        : list.superRefine((items, ctx) => {
+            const cap = maxItems();
+            if (items.length > cap) {
+              ctx.addIssue({ code: 'too_big', origin: 'array', maximum: cap, inclusive: true });
+            }
+          }),
+    )
+    .meta({
+      get maxItems() {
+        return maxItems();
+      },
+    });
 }
 
 /** A count limit that advertises and enforces the cap only in strict mode. */

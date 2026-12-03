@@ -158,6 +158,17 @@ describe('classifyIdentifier', () => {
     });
   });
 
+  it('adds the leading slash to a bare dataset path while preserving the input', () => {
+    const input = 'DoubleMuParked/Run2012C-22Jan2013-v1/AOD';
+    expect(classifyIdentifier(input)).toEqual({
+      input,
+      kind: 'cms_dataset_path',
+      value: `/${input}`,
+    });
+    expect(classifyIdentifier('10.7483/ABCD/EFGH').kind).toBe('doi');
+    expect(classifyIdentifier('https:/record/6004').kind).toBe('unrecognized');
+  });
+
   it.each([
     ['/A/B/C/'],
     ['/A/B'],
@@ -166,7 +177,6 @@ describe('classifyIdentifier', () => {
     ['/A/B/C D'],
     ['/A/B/C"'],
     ['/A/B/C\\'],
-    ['A/B/C'],
   ])('does not classify %j as a dataset path', (input) => {
     expect(classifyIdentifier(input).kind).toBe('unrecognized');
   });

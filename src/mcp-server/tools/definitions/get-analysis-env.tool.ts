@@ -26,6 +26,7 @@ import {
   strList,
   systemDetailsOf,
 } from '@/services/cern-opendata/normalize.js';
+import { hasProductionRelease } from '@/services/cern-opendata/production-metadata.js';
 import {
   absoluteUrl,
   capText,
@@ -452,13 +453,13 @@ export const getAnalysisEnv = tool('cern_opendata_get_analysis_env', {
   async handler(input, ctx) {
     const service = getCernOpenDataService();
     const budget = service.startBudget();
-    const { recid } = input;
-
-    const record = await service.findRecord(recid, budget, ctx);
+    const record = await service.findRecord(input.recid, budget, ctx);
     if (!record) {
-      throw ctx.fail('record_not_found', `No record has recid ${recid}.`, { recid });
+      throw ctx.fail('record_not_found', `No record has recid ${input.recid}.`, {
+        recid: input.recid,
+      });
     }
-    const meta = record.metadata;
+    const { recid, metadata: meta } = record;
     const experiment = strList(meta.experiment);
     const runPeriod = strList(meta.run_period);
 
@@ -599,6 +600,11 @@ export const getAnalysisEnv = tool('cern_opendata_get_analysis_env', {
       .filter((hit) => hit.metadata.type?.primary === 'Software')
       .map(toExampleSoftware);
     const details = systemDetailsOf(meta);
+    if (!details?.release && hasProductionRelease(meta.methodology?.steps)) {
+      fragments.push(
+        `For the releases used in production, call cern_opendata_get_records with ids ["${noticeValue(recid)}"] and read methodology_steps[].release. This record gives no recommended analysis release.`,
+      );
+    }
 
     if (!details && linkedHits.length === 0 && guides.length === 0 && !degraded) {
       fragments.unshift(

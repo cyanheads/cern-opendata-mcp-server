@@ -21,6 +21,7 @@ import {
 import {
   collisionDatasetHit,
   HTML_ERROR_PAGE,
+  hit,
   jsonResponse,
   licensedDatasetHit,
   portalRoute,
@@ -102,6 +103,18 @@ describe('cern-opendata://record/{recid} registration', () => {
       'Read cern-opendata://record/{recid} again in a minute',
     );
   });
+});
+
+it('serves the published entry count in the record JSON independently of event counts', async () => {
+  servePool([
+    hit('atlas-160006', {
+      recid: 'atlas-160006',
+      distribution: { number_entries: 10_955_247_202 },
+    }),
+  ]);
+  const record = await read('atlas-160006');
+  expect(record.distribution).toEqual({ formats: [], number_entries: 10_955_247_202 });
+  expect(recordResource.output?.parse(record).distribution).toEqual(record.distribution);
 });
 
 describe('cern-opendata://record/{recid} params', () => {
@@ -199,6 +212,24 @@ describe('cern-opendata://record/{recid} read', () => {
     expect(new URL(http.calls[0]?.request.url ?? '').searchParams.get('q')).toBe(
       'recid:(cms-93956)',
     );
+  });
+
+  it('resolves a matching experiment alias and rejects the same number under another prefix', async () => {
+    servePool([collisionDatasetHit]);
+    expect(await read('cms-6004')).toMatchObject({
+      id: '6004',
+      recid: '6004',
+      matched_inputs: ['cms-6004'],
+      portal_url: 'https://opendata.cern.ch/record/6004',
+    });
+    await expect(read('atlas-6004')).rejects.toMatchObject({
+      data: { reason: 'record_not_found', recid: 'atlas-6004' },
+    });
+  });
+
+  it('prefers a canonical prefixed recid over a numeric hit from the same experiment', async () => {
+    servePool([collisionDatasetHit, hit('cms-6004', { recid: 'cms-6004', experiment: ['CMS'] })]);
+    expect((await read('cms-6004')).recid).toBe('cms-6004');
   });
 
   it('returns exactly what cern_opendata_get_records returns for the same recid', async () => {

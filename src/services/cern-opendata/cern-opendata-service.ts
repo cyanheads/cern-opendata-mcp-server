@@ -21,12 +21,13 @@ import {
   type Pacer,
   withRetry,
 } from '@cyanheads/mcp-ts-core/utils';
-import type { ClassifiedId } from './identifiers.js';
+import { type ClassifiedId, recidAlias } from './identifiers.js';
 import {
   definedOnly,
   pathSegment,
   recordUrl,
   str,
+  strList,
   toCompactIndex,
   toManifest,
   toRecordHead,
@@ -214,14 +215,66 @@ class TtlLru<V> {
   }
 }
 
+type JsonFrame =
+  | { container: readonly unknown[]; keys?: undefined; index: number }
+  | { container: Record<string, unknown>; keys: string[]; index: number };
+
+/** Count an escaped JSON string only if its unescaped length could fit. */
+function quotedJsonBytes(value: string, remaining: number): number {
+  return value.length + 2 > remaining
+    ? remaining + 1
+    : Buffer.byteLength(JSON.stringify(value), 'utf8');
+}
+
 /**
- * The UTF-8 length of a parsed value's JSON text, or `undefined` when the
- * runtime cannot serialize it: Bun's `JSON.stringify` overflows its stack past
- * about 40,000 nesting levels, which its `JSON.parse` accepts.
+ * Measure parsed JSON under the remaining cache budget without building its
+ * serialized form. Each frame holds only the active container and its next
+ * position, so a wide array does not grow the traversal stack.
  */
-function jsonByteLength(value: unknown): number | undefined {
+function jsonByteLength(value: unknown, limit: number): number | undefined {
   try {
-    return Buffer.byteLength(JSON.stringify(value), 'utf8');
+    const frames: JsonFrame[] = [];
+    let next = value;
+    let bytes = 0;
+    while (true) {
+      if (Array.isArray(next)) {
+        bytes += 2 + Math.max(0, next.length - 1);
+        if (next.length > 0) frames.push({ container: next, index: 0 });
+      } else if (isRecord(next)) {
+        const keys = Object.keys(next);
+        bytes += 2 + keys.length + Math.max(0, keys.length - 1);
+        if (keys.length > 0) frames.push({ container: next, keys, index: 0 });
+      } else if (typeof next === 'string') {
+        bytes += quotedJsonBytes(next, limit - bytes);
+      } else if (typeof next === 'number') {
+        // JSON.parse can produce Infinity from an exponent outside Number's range.
+        bytes += Number.isFinite(next) ? String(next).length : 4;
+      } else {
+        // The other values produced by JSON.parse are null, true and false.
+        bytes += next === false ? 5 : 4;
+      }
+      if (bytes > limit) return;
+
+      while (true) {
+        const frame = frames.at(-1);
+        if (frame === undefined) return bytes;
+        if (frame.keys) {
+          const key = frame.keys[frame.index++];
+          if (key !== undefined) {
+            bytes += quotedJsonBytes(key, limit - bytes);
+            if (bytes > limit) return;
+            next = frame.container[key];
+            if (frame.index === frame.keys.length) frames.pop();
+            break;
+          }
+        } else if (frame.index < frame.container.length) {
+          next = frame.container[frame.index++];
+          if (frame.index === frame.container.length) frames.pop();
+          break;
+        }
+        frames.pop();
+      }
+    }
   } catch (error) {
     if (error instanceof RangeError) return;
     throw error;
@@ -287,10 +340,11 @@ class HitCache {
     const held = previous && previous.expiresAt > this.now() ? previous.keys : [];
     if (previous) this.#drop(previous);
     const allKeys = [...new Set([...held, ...keys])];
-    const hitBytes = jsonByteLength(hit);
+    const keyBytes = allKeys.reduce((sum, key) => sum + Buffer.byteLength(key, 'utf8'), 0);
+    if (keyBytes > this.maxBytes) return;
+    const hitBytes = jsonByteLength(hit, this.maxBytes - keyBytes);
     if (hitBytes === undefined) return;
-    const bytes = allKeys.reduce((sum, key) => sum + Buffer.byteLength(key, 'utf8'), hitBytes);
-    if (bytes > this.maxBytes) return;
+    const bytes = hitBytes + keyBytes;
     deepFreeze(hit);
     const entry: HitEntry = { id, hit, keys: allKeys, bytes, expiresAt: this.now() + this.ttlMs };
     this.#entries.set(id, entry);
@@ -521,7 +575,7 @@ function lookupQuery(ids: readonly ClassifiedId[]): string | undefined {
   const clauses: string[] = [];
   const recids = of('recid');
   const dois = of('doi');
-  const paths = of('cms_dataset_path');
+  const paths = [...new Set(of('cms_dataset_path'))];
   const slugs = of('doc_slug');
   if (recids.length > 0) clauses.push(`recid:(${recids.join(' OR ')})`);
   if (dois.length > 0) clauses.push(`doi:(${quoted(dois)})`);
@@ -547,6 +601,23 @@ function hitMatches(hit: RawHit, id: ClassifiedId): boolean {
   }
 }
 
+/** The canonical ID if this metadata represents the supplied PID or its legacy alias. */
+function matchingRecid(metadata: RawHit['metadata'], requested: string): string | undefined {
+  const canonical = str(metadata.recid);
+  if (canonical === requested) return canonical;
+  const alias = recidAlias(requested);
+  if (
+    alias &&
+    canonical === alias.recid &&
+    strList(metadata.experiment)?.some(
+      (experiment) => experiment.toLowerCase() === alias.experiment,
+    )
+  ) {
+    return canonical;
+  }
+  return undefined;
+}
+
 /**
  * Client for `https://opendata.cern.ch`. Every method takes the call's
  * {@link Budget} (from {@link CernOpenDataService.startBudget}) and the request
@@ -559,6 +630,8 @@ export class CernOpenDataService {
   readonly #userAgent: string;
   readonly #pacer: Pacer;
   readonly #manifests: TtlLru<CompactManifest>;
+  /** Verified file-route aliases point to the canonical keys used by all file caches. */
+  readonly #recordAliases: TtlLru<string>;
   /** Index reads whose search found the record, with its head, by `{recid}/{key}` (a recid holds no `/`). */
   readonly #indexes: TtlLru<IndexListing>;
   /** Record heads from index reads' searches, by recid, so another key of the record skips the search. */
@@ -584,6 +657,7 @@ export class CernOpenDataService {
     );
     const indexCacheSize = options.indexCache?.size ?? 16;
     const indexCacheTtlMs = options.indexCache?.ttlMs ?? CACHE_TTL_MS;
+    this.#recordAliases = new TtlLru(indexCacheSize, CACHE_TTL_MS, this.#now);
     this.#indexes = new TtlLru(indexCacheSize, indexCacheTtlMs, this.#now);
     this.#heads = new TtlLru(indexCacheSize, indexCacheTtlMs, this.#now);
     this.#hits = new HitCache(
@@ -670,9 +744,10 @@ export class CernOpenDataService {
    * Resolve classified ids: those whose `kind:value` resolved within the last
    * 15 minutes come from the lookup cache, and the rest in one search (`q` of
    * OR-joined clauses, `size=100`, `sort=bestmatch`), plus at most one retry
-   * with uppercased DOIs that neither that search nor a cached hit in the call
-   * matched. Ids resolving to one record collapse into
-   * one match, ordered by first matching input; `missing` keeps input order
+   * with missed uppercased DOIs and possible numeric alias targets. Exact
+   * recids win, even when a numeric record has a matching experiment. Ids
+   * resolving to one record collapse into one match, ordered by first matching
+   * input; `missing` keeps input order
    * and includes every `unrecognized` id. No request is made when no
    * uncached id is recognized. A failed retry fails the call (Decision 23).
    * Only a lookup whose searches all succeeded stores its hits, and only the
@@ -705,10 +780,22 @@ export class CernOpenDataService {
         !hits.some((hit) => hitMatches(hit, id)) &&
         !cachedDoiMatch(id),
     );
-    if (missedDois.length > 0) {
-      const upper = missedDois.map((id) => ({ ...id, value: id.value.toUpperCase() }));
-      hits.push(...(await this.#lookupHits(upper, budget, ctx)));
+    const aliasTargets = new Set<string>();
+    for (const id of uncached) {
+      if (id.kind !== 'recid') continue;
+      const alias = recidAlias(id.value);
+      if (
+        alias &&
+        !hits.some((hit) => str(hit.metadata.recid) === alias.recid || hitMatches(hit, id))
+      ) {
+        aliasTargets.add(alias.recid);
+      }
     }
+    const fallbackIds: ClassifiedId[] = [
+      ...missedDois.map((id) => ({ ...id, value: id.value.toUpperCase() })),
+      ...[...aliasTargets].map((value): ClassifiedId => ({ input: value, kind: 'recid', value })),
+    ];
+    if (fallbackIds.length > 0) hits.push(...(await this.#lookupHits(fallbackIds, budget, ctx)));
 
     const matches = new Map<string, LookupMatch>();
     const missing: ClassifiedId[] = [];
@@ -716,7 +803,11 @@ export class CernOpenDataService {
     const aliases: [key: string, id: string][] = [];
     for (const id of ids) {
       const key = lookupKey(id);
-      const searched = id.kind === 'unrecognized' ? undefined : hits.find((h) => hitMatches(h, id));
+      const searched =
+        hits.find((hit) => hitMatches(hit, id)) ??
+        (id.kind === 'recid'
+          ? hits.find((hit) => matchingRecid(hit.metadata, id.value) !== undefined)
+          : undefined);
       const hit =
         id.kind === 'unrecognized'
           ? undefined
@@ -745,10 +836,22 @@ export class CernOpenDataService {
     return page.hits;
   }
 
-  /** The record hit for `recid` (`q=recid:{n}`, `size=1`, files skipped), or `null` when none. */
-  async findRecord(recid: string, budget: Budget, ctx: Context): Promise<RawHit | null> {
+  /** Find the exact recid or verify a prefixed alias with lightweight search. */
+  async findRecord(
+    recid: string,
+    budget: Budget,
+    ctx: Context,
+  ): Promise<(RawHit & { recid: string }) | null> {
     const page = await this.searchBuilt({ q: `recid:${recid}`, size: 1 }, budget, ctx);
-    return page.hits.find((hit) => str(hit.metadata.recid) === recid) ?? null;
+    const exact = page.hits.find((hit) => str(hit.metadata.recid) === recid);
+    if (exact) return { ...exact, recid };
+    const alias = recidAlias(recid);
+    if (!alias) return null;
+    const fallback = await this.searchBuilt({ q: `recid:${alias.recid}`, size: 1 }, budget, ctx);
+    const hit = fallback.hits.find(
+      (candidate) => matchingRecid(candidate.metadata, recid) === alias.recid,
+    );
+    return hit ? { ...hit, recid: alias.recid } : null;
   }
 
   /**
@@ -759,12 +862,13 @@ export class CernOpenDataService {
    * the record is served again.
    */
   async getManifest(recid: string, budget: Budget, ctx: Context): Promise<CompactManifest | null> {
-    const cached = this.#manifests.get(recid);
+    const requested = this.#recordAliases.get(recid) ?? recid;
+    const cached = this.#manifests.get(requested);
     if (cached) return cached;
     const fetched = await this.#request(
       {
         route: 'record',
-        url: `${PORTAL_ORIGIN}/api/records/${encodeURIComponent(recid)}`,
+        url: `${PORTAL_ORIGIN}/api/records/${encodeURIComponent(requested)}`,
         operation: 'CernOpenData.getManifest',
         parse: parseMetadataEnvelope,
         recid,
@@ -773,11 +877,16 @@ export class CernOpenDataService {
       ctx,
     );
     if (fetched.status !== 200) return null;
-    const manifest = toManifest(recid, fetched.body.metadata);
-    this.#manifests.set(recid, manifest);
+    const { metadata } = fetched.body;
+    const canonical =
+      str(metadata.recid) === undefined ? requested : matchingRecid(metadata, requested);
+    if (!canonical) return null;
+    const manifest = toManifest(canonical, metadata);
+    if (canonical !== recid) this.#recordAliases.set(recid, canonical);
+    this.#manifests.set(canonical, manifest);
     this.#manifestEpoch++;
-    this.#heads.delete(recid);
-    this.#indexes.deleteWhere((key) => key.startsWith(`${recid}/`));
+    this.#heads.delete(canonical);
+    this.#indexes.deleteWhere((key) => key.startsWith(`${canonical}/`));
     return manifest;
   }
 
@@ -796,7 +905,8 @@ export class CernOpenDataService {
    * while the read was in flight.
    */
   async getIndex(recid: string, key: string, budget: Budget, ctx: Context): Promise<IndexLookup> {
-    const manifest = this.#manifests.get(recid);
+    const requested = this.#recordAliases.get(recid) ?? recid;
+    const manifest = this.#manifests.get(requested);
     if (manifest) {
       const index = manifest.indexes.find((entry) => entry.key === key);
       return index
@@ -804,34 +914,40 @@ export class CernOpenDataService {
         : { kind: 'index_not_found' };
     }
     if (pathSegment(key) === undefined || !key.isWellFormed()) return { kind: 'index_not_found' };
-    const cacheKey = `${recid}/${key}`;
+    const cacheKey = `${requested}/${key}`;
     const cached = this.#indexes.get(cacheKey);
     if (cached) return { kind: 'found', listing: cached };
 
-    const cachedHead = this.#heads.get(recid);
+    const cachedHead = this.#heads.get(requested);
     const epoch = this.#manifestEpoch;
-    const [fetched, hit] = await Promise.all([
+    const readIndex = (id: string) =>
       this.#request(
         {
           route: 'index',
-          url: `${PORTAL_ORIGIN}/record/${encodeURIComponent(recid)}/file_index/${encodeURIComponent(key)}`,
+          url: `${PORTAL_ORIGIN}/record/${encodeURIComponent(id)}/file_index/${encodeURIComponent(key)}`,
           operation: 'CernOpenData.getIndex',
           parse: indexEnvelope(key),
         },
         budget,
         ctx,
-      ),
-      cachedHead ? undefined : this.findRecord(recid, budget, ctx),
+      );
+    const [first, hit] = await Promise.all([
+      readIndex(requested),
+      cachedHead ? undefined : this.findRecord(requested, budget, ctx),
     ]);
-    const head = cachedHead ?? (hit ? toRecordHead(recid, hit.metadata) : undefined);
+    const canonical = hit?.recid ?? requested;
+    const head = cachedHead ?? (hit ? toRecordHead(canonical, hit.metadata) : undefined);
+    const fetched =
+      first.status === 404 && requested !== canonical ? await readIndex(canonical) : first;
+    if (canonical !== recid) this.#recordAliases.set(recid, canonical);
     const cacheable = epoch === this.#manifestEpoch;
-    if (hit && head && cacheable) this.#heads.set(recid, head);
+    if (hit && head && cacheable) this.#heads.set(canonical, head);
     if (fetched.status !== 200) return { kind: head ? 'index_not_found' : 'record_not_found' };
     const listing: IndexListing = {
-      record: head ?? { recid },
-      index: toCompactIndex(fetched.body, recid),
+      record: head ?? { recid: canonical },
+      index: toCompactIndex(fetched.body, canonical),
     };
-    if (head && cacheable) this.#indexes.set(cacheKey, listing);
+    if (head && cacheable) this.#indexes.set(`${canonical}/${key}`, listing);
     return { kind: 'found', listing };
   }
 
@@ -905,6 +1021,7 @@ export class CernOpenDataService {
     this.#pacer.dispose();
     this.#hits.clear();
     this.#manifests.clear();
+    this.#recordAliases.clear();
     this.#indexes.clear();
     this.#heads.clear();
     this.#runLists = undefined;

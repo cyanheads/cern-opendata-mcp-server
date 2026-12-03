@@ -143,6 +143,7 @@ export function toSearchHit(hit: RawHit): SearchHit {
     availability: availabilityOf(meta),
     collision_energy: str(meta.collision_information?.energy),
     collision_type: str(meta.collision_information?.type),
+    number_entries: num(meta.distribution?.number_entries),
     number_events: num(meta.distribution?.number_events),
     number_files: num(meta.distribution?.number_files),
     size_in_bytes: num(meta.distribution?.size),
@@ -363,6 +364,7 @@ function distributionOf(meta: RawMetadata): RecordShape['distribution'] {
   if (!distribution || typeof distribution !== 'object') return;
   return definedOnly<NonNullable<RecordShape['distribution']>>({
     formats: strList(distribution.formats) ?? [],
+    number_entries: num(distribution.number_entries),
     number_events: num(distribution.number_events),
     number_files: num(distribution.number_files),
     size_in_bytes: num(distribution.size),

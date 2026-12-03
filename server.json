@@ -23,7 +23,7 @@
       "environmentVariables": [
         {
           "name": "CERN_OPENDATA_CLAMP_LIMITS",
-          "description": "Serve oversized page requests at the tool's cap. Set false to reject them.",
+          "description": "Serve oversized pages at the tool's cap and accept up to 1,000 record IDs. Disable to reject oversized pages and limit record IDs to 100.",
           "format": "boolean",
           "isRequired": false,
           "default": "true"
@@ -49,7 +49,7 @@
       "environmentVariables": [
         {
           "name": "CERN_OPENDATA_CLAMP_LIMITS",
-          "description": "Serve oversized page requests at the tool's cap. Set false to reject them.",
+          "description": "Serve oversized pages at the tool's cap and accept up to 1,000 record IDs. Disable to reject oversized pages and limit record IDs to 100.",
           "format": "boolean",
           "isRequired": false,
           "default": "true"

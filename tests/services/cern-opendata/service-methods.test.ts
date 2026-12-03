@@ -254,7 +254,7 @@ describe('lookup', () => {
       ),
     ]);
     const result = await service.lookup(
-      ids('6004', '101', doiUpper, path, 'cms-guide-docker', 'recid:30517'),
+      ids('6004', '101', doiUpper, path, path.slice(1), 'cms-guide-docker', 'recid:30517'),
       service.startBudget(),
       ctx,
     );
@@ -271,7 +271,7 @@ describe('lookup', () => {
     });
     expect(result.missing).toEqual([]);
     expect(result.matches.map((m) => [m.hit.id, m.matchedInputs])).toEqual([
-      [6004, ['6004', doiUpper, path]],
+      [6004, ['6004', doiUpper, path, path.slice(1)]],
       [101, ['101']],
       ['cms-guide-docker', ['cms-guide-docker']],
       [30517, ['recid:30517']],
@@ -290,6 +290,39 @@ describe('lookup', () => {
       ['atlas-160006', ['ATLAS-160006']],
     ]);
     expect(result.missing).toEqual([]);
+  });
+
+  it('resolves prefixed aliases in one files-skipped fallback and caches only verified matches', async () => {
+    const { service, http, ctx } = makeService([
+      searchRoute(jsonResponse(searchBody([prefixedDatasetHit])), true),
+      searchRoute(jsonResponse(searchBody([collisionDatasetHit]))),
+    ]);
+    const inputs = ids('cms-6004', 'atlas-6004', 'atlas-160006', '6004');
+    const first = await service.lookup(inputs, service.startBudget(), ctx);
+    expect(first.matches.map(({ hit, matchedInputs }) => [hit.id, matchedInputs])).toEqual([
+      [6004, ['cms-6004', '6004']],
+      ['atlas-160006', ['atlas-160006']],
+    ]);
+    expect(first.missing).toEqual([inputs[1]]);
+    expect(requestedUrls(http).map(q)).toEqual([
+      'recid:(cms-6004 OR atlas-6004 OR atlas-160006 OR 6004)',
+      'recid:(6004)',
+    ]);
+    expect(requestedUrls(http).every((url) => url.searchParams.get('skip_files') === '1')).toBe(
+      true,
+    );
+    const cached = await service.lookup(
+      ids('6004', 'https://opendata.cern.ch/record/cms-6004'),
+      service.startBudget(),
+      ctx,
+    );
+    expect(cached.matches).toEqual([
+      {
+        hit: collisionDatasetHit,
+        matchedInputs: ['6004', 'https://opendata.cern.ch/record/cms-6004'],
+      },
+    ]);
+    expect(http.calls).toHaveLength(2);
   });
 
   it('builds a clause only for the identifier kinds present', async () => {
@@ -603,6 +636,54 @@ describe('lookup cache', () => {
     expect(second).toEqual(first);
   });
 
+  it.each([0, -1])(
+    'charges the exact JSON and lookup key bytes at cap adjustment %i',
+    async (delta) => {
+      const source = String.raw`{"id":"7","metadata":{"recid":"7","é😀\ud800\t\"\\":["café😀\udfff\n\"\\",null,true,false,1e21,-0,1e400,{"":[]}],"empty":{}}}`;
+      const bytes =
+        Buffer.byteLength(
+          String.raw`{"id":"7","metadata":{"recid":"7","é😀\ud800\t\"\\":["café😀\udfff\n\"\\",null,true,false,1e+21,0,null,{"":[]}],"empty":{}}}`,
+          'utf8',
+        ) + 'recid:7'.length;
+      const { service, http, ctx } = makeService(
+        [
+          searchRoute(
+            () =>
+              new Response(`{"hits":{"total":1,"hits":[${source}]}}`, {
+                headers: { 'content-type': 'application/json' },
+              }),
+          ),
+        ],
+        { lookupCache: { maxBytes: bytes + delta } },
+      );
+      const first = await lookupOf(service, ctx, '7');
+      const second = await lookupOf(service, ctx, '7');
+      expect(first.missing).toEqual([]);
+      expect(second).toEqual(first);
+      expect(http.calls).toHaveLength(delta === 0 ? 1 : 2);
+    },
+  );
+
+  it('stops counting once a parsed subtree exhausts the remaining budget', async () => {
+    const title = 'A title after the oversized subtree';
+    const body = `{"hits":{"total":1,"hits":[{"id":"7","metadata":{"recid":"7","padding":[${'0,'.repeat(49)}0],"title":"${title}"}}]}}`;
+    const { service, http, ctx } = makeService(
+      [searchRoute(() => new Response(body, { headers: { 'content-type': 'application/json' } }))],
+      { lookupCache: { maxBytes: 64 } },
+    );
+    const quote = vi.spyOn(JSON, 'stringify');
+    try {
+      for (let call = 0; call < 2; call++) {
+        const result = await lookupOf(service, ctx, '7');
+        expect(result.matches[0]?.hit.metadata.title).toBe(title);
+      }
+      expect(quote.mock.calls.some(([value]) => value === title)).toBe(false);
+      expect(http.calls).toHaveLength(2);
+    } finally {
+      quote.mockRestore();
+    }
+  });
+
   it('evicts the least recently used hits until the charged bytes fit, not by entry count', async () => {
     const small = (slug: string) => docHitWithBody(slug, 100);
     const smallBytes = jsonBytes(small('sm-a'));
@@ -829,83 +910,43 @@ describe('lookup cache', () => {
       },
     );
 
-    it('serves a hit nested too deeply to measure uncached, never failing the lookup', async () => {
+    it('measures and freezes deeply nested parsed JSON and reuses the cached hit', async () => {
       const depth = 200_000;
       const body = `{"hits":{"total":1,"hits":[{"id":"7","metadata":{"recid":"7","title":"Deep","nested":${'['.repeat(depth)}${']'.repeat(depth)}}}]}}`;
-      let requests = 0;
       const { service, http, ctx } = makeService([
-        searchRoute(
-          () =>
-            new Response(
-              ++requests === 1
-                ? body
-                : '{"hits":{"total":1,"hits":[{"id":"7","metadata":{"recid":"7","title":"Refetched"}}]}}',
-              { headers: { 'content-type': 'application/json' } },
-            ),
-        ),
+        searchRoute(() => new Response(body, { headers: { 'content-type': 'application/json' } })),
       ]);
-      const stringify = JSON.stringify.bind(JSON);
-      let measured = false;
-      let overflowed = false;
-      const spy = vi
-        .spyOn(JSON, 'stringify')
-        .mockImplementation(
-          (value: unknown, replacer?: (number | string)[] | null, space?: string | number) => {
-            const deepHit =
-              value !== null &&
-              typeof value === 'object' &&
-              'metadata' in value &&
-              value.metadata !== null &&
-              typeof value.metadata === 'object' &&
-              'nested' in value.metadata;
-            if (deepHit) measured = true;
-            try {
-              return stringify(value, replacer, space);
-            } catch (error) {
-              if (deepHit && error instanceof RangeError) overflowed = true;
-              throw error;
-            }
-          },
-        );
-      try {
-        const result = await lookupOf(service, ctx, '7');
-        expect(result.matches.map((m) => [m.hit.id, m.hit.metadata.title])).toEqual([
-          ['7', 'Deep'],
-        ]);
-        const metadata = result.matches[0]?.hit.metadata;
-        if (!metadata || !('nested' in metadata)) throw new Error('Expected nested metadata.');
-        let nested: unknown = metadata.nested;
-        for (let level = 1; level < depth; level++) {
-          if (!Array.isArray(nested) || nested.length !== 1) {
-            throw new Error(`Expected nested array at level ${level}.`);
-          }
-          nested = nested[0];
+      const result = await lookupOf(service, ctx, '7');
+      expect(result.matches.map((m) => [m.hit.id, m.hit.metadata.title])).toEqual([['7', 'Deep']]);
+      const record = result.matches[0]?.hit;
+      const metadata = record?.metadata;
+      if (!metadata || !('nested' in metadata)) throw new Error('Expected nested metadata.');
+      expect(Object.isFrozen(record)).toBe(true);
+      expect(Object.isFrozen(metadata)).toBe(true);
+      let nested: unknown = metadata.nested;
+      for (let level = 1; level < depth; level++) {
+        if (!Array.isArray(nested) || nested.length !== 1 || !Object.isFrozen(nested)) {
+          throw new Error(`Expected frozen nested array at level ${level}.`);
         }
-        expect(nested).toEqual([]);
-        expect(measured).toBe(true);
-        const repeated = await lookupOf(service, ctx, '7');
-        expect(repeated.matches.map((m) => [m.hit.id, m.hit.metadata.title])).toEqual([
-          ['7', overflowed ? 'Refetched' : 'Deep'],
-        ]);
-        expect(http.calls).toHaveLength(overflowed ? 2 : 1);
-      } finally {
-        spy.mockRestore();
+        nested = nested[0];
       }
+      expect(nested).toEqual([]);
+      expect(Object.isFrozen(nested)).toBe(true);
+      const repeated = await lookupOf(service, ctx, '7');
+      expect(repeated.matches[0]?.hit).toBe(record);
+      expect(http.calls).toHaveLength(1);
     });
 
-    it('serves a hit uncached when serializing it throws RangeError, on any runtime', async () => {
+    it('serves a hit uncached when quoting one scalar throws RangeError', async () => {
       const { service, http, ctx } = servePool([collisionDatasetHit]);
       const stringify = JSON.stringify.bind(JSON);
+      let rejectedQuotes = 0;
       const spy = vi
         .spyOn(JSON, 'stringify')
         .mockImplementation(
           (value: unknown, replacer?: (number | string)[] | null, space?: string | number) => {
-            if (
-              value !== null &&
-              typeof value === 'object' &&
-              'metadata' in value &&
-              !('hits' in value)
-            ) {
+            if (value === '/DoubleMuParked/Run2012B-22Jan2013-v1/AOD') {
+              rejectedQuotes++;
               throw new RangeError('Maximum call stack size exceeded.');
             }
             return stringify(value, replacer, space);
@@ -918,6 +959,7 @@ describe('lookup cache', () => {
       } finally {
         spy.mockRestore();
       }
+      expect(rejectedQuotes).toBe(2);
       expect(http.calls).toHaveLength(2);
     });
   });

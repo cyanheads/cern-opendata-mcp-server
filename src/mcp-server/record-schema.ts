@@ -120,6 +120,7 @@ export const RecordSchema = z
         formats: z
           .array(z.string().describe('One file format or data tier.'))
           .describe('File formats and data tiers, such as aod or nanoaod; empty when none.'),
+        number_entries: z.number().optional().describe('Published number of dataset entries.'),
         number_events: z.number().optional().describe('Number of events.'),
         number_files: z.number().optional().describe('Number of files.'),
         size_in_bytes: z.number().optional().describe('Total size in bytes.'),

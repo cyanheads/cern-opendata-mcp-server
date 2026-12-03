@@ -91,6 +91,13 @@ function objectsOf(value: unknown): Record<string, unknown>[] {
 const crossSectionKeys = productionMetadataShape.cross_section.unwrap().keyof().options;
 const configurationFileKeys = ConfigurationFileSchema.keyof().options;
 
+/** Whether the record can supply a production release when its recommended analysis release is absent. */
+export function hasProductionRelease(steps: unknown): boolean {
+  return objectsOf(steps).some(
+    (step) => typeof step.release === 'string' && step.release.trim() !== '',
+  );
+}
+
 /** Project the portal fields without modifying a cached hit or executing its configurations. */
 export function productionMetadataOf(
   steps: unknown,

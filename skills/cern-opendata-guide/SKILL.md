@@ -4,7 +4,7 @@ description: Find CERN Open Data suitable for an analysis with cern_opendata_* t
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.0"
+  version: "1.1"
 ---
 
 ## Scope
@@ -39,13 +39,15 @@ Call `cern_opendata_list_files` on the selected record. Follow child recids when
 
 Call `cern_opendata_get_analysis_env` on the selected dataset. Use the dataset's stated release, global tag and images as the starting context; inspect candidate condition, VM and validation records before choosing among them. The environment search includes run-period matches, so appearing in the result alone does not establish suitability for the chosen collision or simulated dataset.
 
+When the environment points to `methodology_steps[].release`, open that recid with `cern_opendata_get_records`. The ordered steps identify the releases used to produce the data. Use the record’s environment and guides for analysis setup.
+
 Read relevant guides with `cern_opendata_get_records` when their excerpts do not cover the needed setup step. Follow a guide's slug and the supplied continuation offset; continue full document bodies with their returned next offset. Preserve reference definitions supplied beside excerpts when resolving their links. Keep separately licensed software and guide code distinct from the data's license.
 
 ### Establish CMS certification and trigger context
 
 Start `cern_opendata_get_validated_runs` from the CMS collision dataset so its linked certification and dataset run bounds guide selection. If several lists match, select the appropriate candidate and continue with its recid. When changing from dataset selection to a list recid, carry forward the dataset bounds if the task still concerns that dataset: a list recid selects the list itself. Distinguish whole-list summary counts from returned runs, and preserve the upper run bound when continuing a bounded result.
 
-If the dataset links no list, follow the tool's period-specific recovery. The reference table is a snapshot; the live validated-run collection is authoritative. Do not infer that an unsupported period or a non-CMS dataset has no valid data.
+If the dataset links no list, follow the tool's period-specific recovery. A period such as `Run2012B` can select a list spanning several periods. Supply the dataset recid or its known run bounds before attributing the returned rows to that dataset. The reference table is a snapshot; the live validated-run collection is authoritative. Do not infer that an unsupported period or a non-CMS dataset has no valid data.
 
 Take trigger names from the dataset's methodology or other stated analysis context into `cern_opendata_search_trigger_paths`. Compare the returned year and version run ranges with the dataset. For prescales, follow menu recids into configuration files and locate CMS luminosity records for the column used by run and luminosity section; trigger search does not return those factors. Its 2011–2016 coverage limits any negative conclusion.
 

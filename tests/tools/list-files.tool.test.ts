@@ -219,6 +219,54 @@ describe('cern_opendata_list_files input', () => {
     expect(second.files.map((file) => file.key)).toEqual(['training_files.json_1']);
   });
 
+  it('uses canonical record and download links for alias manifests without invalidating alias cursors', async () => {
+    const body = {
+      ...filesRecordBody,
+      metadata: { ...filesRecordBody.metadata, experiment: ['CMS'] },
+    };
+    const { http } = serve({ ...BODIES, 'cms-6004': body });
+    const first = await run({ recid: 'cms-6004', limit: 1 });
+    expect(success(first)).toMatchObject({
+      recid: '6004',
+      portal_url: 'https://opendata.cern.ch/record/6004',
+      files: [{ https_url: 'https://opendata.cern.ch/record/6004/files/file_a.root' }],
+    });
+    expect(textOf(first)).toContain('## Files of record 6004:');
+    const oldCursor = cursorOf({ r: 'cms-6004', i: null, o: 1 });
+    const second = success(await run({ recid: 'cms-6004', limit: 1, cursor: oldCursor }));
+    expect(second.files[0]?.key).toBe('file_b.root');
+    const cursor = success(first).next_cursor;
+    for (const recid of ['6004', 'cms-6004']) {
+      expect(success(await run({ recid, limit: 1, cursor })).files).toEqual(second.files);
+    }
+    expect(success(await run({ recid: '6004', limit: 1 })).files).toEqual(success(first).files);
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it('returns the same alias index and missing-index error with a cold or cached manifest', async () => {
+    const body = {
+      ...indexedRecordBody,
+      metadata: { ...indexedRecordBody.metadata, experiment: ['ATLAS'] },
+    };
+    const { http } = serve({ ...BODIES, '24464': body });
+    const input = { recid: 'atlas-24464', index: 'ds_a_file_index.json', limit: 1 };
+    const cold = await run(input);
+    expect(success(cold)).toMatchObject({
+      recid: '24464',
+      indexes: [
+        { json_url: 'https://opendata.cern.ch/record/24464/file_index/ds_a_file_index.json' },
+      ],
+    });
+    expect(textOf(cold)).toContain('## Files of record 24464:');
+    const absent = { ...input, index: 'missing.json' };
+    expect(errorOf(await run(absent)).data?.reason).toBe('index_not_found');
+    await run({ recid: '24464' });
+    const requestCount = http.calls.length;
+    expect(success(await run(input))).toEqual(success(cold));
+    expect(errorOf(await run(absent)).data?.reason).toBe('index_not_found');
+    expect(http.calls).toHaveLength(requestCount);
+  });
+
   it.each([
     [''],
     ['   '],

@@ -2,7 +2,7 @@
 
 **Server:** cern-opendata-mcp-server
 **Version:** 0.4.0
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.22`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.26`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
 **MCP SDK:** `@modelcontextprotocol/server` ^2.4.0
 **Zod:** ^4.6.7
@@ -15,7 +15,7 @@
 
 ## Domain
 
-Seven read-only tools and one declared record resource over the CERN Open Data Portal (`https://opendata.cern.ch`), a keyless Invenio application on OpenSearch. The published `cern-opendata-guide` also has SDK-generated skill resources. `CERN_OPENDATA_CLAMP_LIMITS` controls oversized page requests.
+Seven read-only tools and one declared record resource over the CERN Open Data Portal (`https://opendata.cern.ch`), a keyless Invenio application on OpenSearch. The published `cern-opendata-guide` also has SDK-generated skill resources. `CERN_OPENDATA_CLAMP_LIMITS` controls oversized page requests and the record-ID input ceiling.
 
 | Upstream route | Used by |
 |:---------------|:--------|
@@ -94,8 +94,8 @@ export const getRecords = tool('cern_opendata_get_records', {
   description: 'Fetch full metadata for 1-20 records in one call, by recid, DOI, CMS dataset path (/Primary/Era/TIER) or documentation slug. …',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
-    ids: requiredListInput(100, z.string().max(500).describe('One identifier: …'), 'At least one identifier is required (…, up to 100); …')
-      .describe('Identifiers to resolve: up to 100, of which the first 20 distinct are looked up and the rest returned under deferred. …'),
+    ids: requiredListInput(idsCeiling, z.string().max(500).describe('One identifier: …'), 'At least one identifier is required (…); …')
+      .meta({ get description() { return `Identifiers to resolve: up to ${idsCeiling()}, of which the first 20 distinct are looked up and the rest returned under deferred. …`; } }),
     body_offset: blankAsUnset(z.number().int().min(0).default(0)).describe('With exactly one documentation or news id: where its body slice starts …'),
     include_scripts: …, // Opt in to verbatim production scripts from methodology steps.
   }),
@@ -178,7 +178,9 @@ No prompts. Server instructions carry essential routing and constraints; `skills
 
 ### Server config
 
-`CERN_OPENDATA_CLAMP_LIMITS` defaults to true. When false, each list tool advertises its page cap as the maximum and rejects larger values. The portal is keyless. Pacing, byte ceilings, call deadlines and cache limits are constants in `CernOpenDataService`.
+`CERN_OPENDATA_CLAMP_LIMITS` defaults to true. When false, each list tool advertises its page cap as the maximum and rejects larger values. Record lookup accepts 1,000 distinct IDs by default or 100 in strict mode, with 20 looked up per call. The portal is keyless. Pacing, byte ceilings, call deadlines and cache limits are constants in `CernOpenDataService`.
+
+Use `z.stringbool()` for env flags. It accepts `true/false`, `1/0`, `yes/no`, `on/off`, `y/n`, and `enabled/disabled` in any case. `parseEnvConfig` loads `.env` before parsing under both Bun and Node. In `setup()` its `ConfigurationError` is shown as a startup banner. During module import, the error exits with its stack.
 
 ### Server identity and instructions
 
@@ -235,7 +237,7 @@ The rest of the Context surface (`ctx.state`, `ctx.requestInput`, `ctx.inputs`, 
 
 Handlers throw — the framework catches, classifies, and formats.
 
-**Recommended: typed error contract.** Declare `errors: [{ reason, code, when, recovery, retryable?, severity?, thrownBy? }]` on `tool()` / `resource()` to receive `ctx.fail(reason, …)` typed against the reason union. TypeScript catches typos at compile time, `data.reason` is auto-populated for observability, linter enforces conformance against the handler body. `recovery` is required (≥ 5 words, lint-validated) — the single source of truth for the agent's next move. The framework puts it on the wire whenever a failure carrying that `reason` arrives without a hint — a bare `ctx.fail('reason')` or a service throw with `data: { reason }` — as `data.recovery.hint`, mirrored into `content[]` text unless the message already contains it verbatim; override with an explicit `{ recovery: { hint: '...' } }` when dynamic runtime context matters. Every error envelope also carries `data.requestId`, the id the server's log records for that call carry, and `content[]` closes with the reason, retryability and delay when present, and the request ID. Mark an entry the service layer throws with `thrownBy: 'service'` so `error-contract-unthrown` skips it — lint-only metadata, nothing at runtime reads it. Baseline codes (`InternalError`, `ServiceUnavailable`, `Timeout`, `ValidationError`, `SerializationError`, `RequestCancelled`) bubble freely and don't need declaring.
+**Recommended: typed error contract.** Declare `errors: [{ reason, code, when, recovery, retryable?, severity?, thrownBy? }]` on `tool()` / `resource()` to receive `ctx.fail(reason, …)` typed against the reason union. TypeScript catches typos at compile time, `data.reason` is auto-populated for observability, linter enforces conformance against the handler body. `recovery` is required (≥ 5 words, lint-validated) — the single source of truth for the agent's next move. The framework puts it on the wire whenever a failure carrying that `reason` arrives without a hint — a bare `ctx.fail('reason')` or a service throw with `data: { reason }` — as `data.recovery.hint`, mirrored into `content[]` text unless the message already contains it verbatim; override with an explicit `{ recovery: { hint: '...' } }` when dynamic runtime context matters. A declared `retryable` also reaches service throws as `data.retryable` unless the throw sets its own. Every error envelope also carries `data.requestId`, the id the server's log records for that call carry, and `content[]` closes with the reason, retryability and delay when present, and the request ID. Mark an entry the service layer throws with `thrownBy: 'service'` so `error-contract-unthrown` skips it — lint-only metadata, nothing at runtime reads it. Baseline codes (`InternalError`, `ServiceUnavailable`, `Timeout`, `ValidationError`, `SerializationError`, `RequestCancelled`) bubble freely and don't need declaring.
 
 ```ts
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
@@ -267,7 +269,7 @@ throw new Error('Item not found');           // → NotFound
 throw new Error('Invalid query format');     // → ValidationError
 
 // McpError — when no factory exists for the code
-import { McpError, JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 throw new McpError(JsonRpcErrorCode.InitializationFailed, 'Connection failed', { pool: 'primary' });
 ```
 
@@ -385,7 +387,7 @@ Available skills:
 | `api-services` | LLM, Speech, Graph services |
 | `api-testing` | createMockContext, test patterns |
 | `api-utils` | Formatting, parsing, security, pagination, scheduling, telemetry helpers |
-| `api-telemetry` | OTel catalog: spans, metrics, completion logs, env config, cardinality rules |
+| `api-telemetry` | OTel instrumentation and opt-in usage reports |
 | `api-workers` | Cloudflare Workers runtime |
 
 **Chaining skills into pipelines.** When the user wants a multi-phase effort — build this server out, QA-and-fix the surface, update-and-ship — *and you can spawn sub-agents*, `framework-skills/orchestrations/SKILL.md` sequences the task skills above into a gated pipeline with verification at each step. Read it to drive the run. Optional: skip it if you can't orchestrate sub-agents, and ignore it entirely if you were *spawned* as one — you've already been scoped to a single phase.
@@ -407,14 +409,14 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Packaging surface checks — `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
 | `bun run list-skills` | Print the skill registry |
 | `bun run tree` | Generate directory structure doc |
 | `bun run format` | Auto-fix formatting (safe fixes only) |
 | `bun run format:unsafe` | Also apply Biome's unsafe autofixes — review the diff; they can change behavior |
-| `bun run test` | Run tests (Vitest — use `bun run test`, not `bun test`) |
+| `bun run test` | Run Vitest on Bun (`[run] bun = true` in `bunfig.toml`) |
 | `bun run test:coverage` | Run tests with coverage |
-| `bun run start` | Run the built server (transport from `MCP_TRANSPORT_TYPE`) |
+| `bun run start` | Run the built server on Bun (transport from `MCP_TRANSPORT_TYPE`). Use `node dist/index.js` to run on Node.js. |
 | `bun run start:stdio` | Production mode (stdio) |
 | `bun run start:http` | Production mode (HTTP) |
 | `bun run changelog:build` | Regenerate `CHANGELOG.md` from `changelog/*.md` |
@@ -429,7 +431,9 @@ When you complete a skill's checklist, check the boxes and add a completion time
 
 ## Bundling
 
-`npm run bundle` produces a `.mcpb` extension bundle for one-click install in Claude Desktop. `mcpb pack` reads `.mcpbignore`, so every root dev path needs a root-anchored exclusion (`/docs/`, never `docs/`, which also strips dependency paths); published root `skills/` stays included. `scripts/clean-mcpb.ts` then prunes dev dependencies and strips agent docs at dependency roots and `SKILL.md` anywhere under a dependency, platform-specific native bindings, node-gyp generator output beside `binding.gyp` (compiled `*.node` addons stay), and build-only package files from the framework and `better-sqlite3`. Nested runtime paths such as the MCP SDK's `dist/ext/skills/` stay included. MCPB is stdio-only; HTTP and Workers deployments are unaffected. Consumers who do not need bundles can delete `manifest.json` and `.mcpbignore`; `lint:packaging` skips those checks.
+`npm run bundle` produces a `.mcpb` extension bundle for one-click install in Claude Desktop. `mcpb pack` reads `.mcpbignore`, so every root dev path needs a root-anchored exclusion (`/docs/`, never `docs/`, which also strips dependency paths); published root `skills/` stays included. `scripts/clean-mcpb.ts` then prunes dev dependencies and strips agent docs at dependency roots and `SKILL.md` anywhere under a dependency, platform-specific native bindings, node-gyp generator output beside `binding.gyp` (compiled `*.node` addons stay), build-only package files from the framework and `better-sqlite3`, and dependency test suites (`test/`, `tests/`, and `__tests__/` at package roots and `*.test.*` or `*.spec.*` scripts anywhere). Nested runtime paths such as the MCP SDK's `dist/ext/skills/` stay included. MCPB is stdio-only; HTTP and Workers deployments are unaffected. Consumers who do not need bundles can delete `manifest.json` and `.mcpbignore`; `lint:packaging` skips those checks.
+
+**README install badges** (Claude Desktop `.mcpb`, Codex, GitHub Copilot) and the `encodeURIComponent` config-generation command follow `framework-skills/polish-docs-meta/references/readme.md`.
 
 **Adding an env var requires both files:** `server.json` (registry discovery, `environmentVariables[]`) and `manifest.json` (bundle install UX, `mcp_config.env` + `user_config`). `lint:packaging` (run by `devcheck`) verifies the env var names match, that every `user_config` option is wired into `mcp_config.env` as `"X": "${user_config.X}"` (the host substitutes nothing else — `"${X}"` reaches the server as that literal string), and that an optional string option carries `"default": ""`.
 
@@ -485,7 +489,7 @@ import { getMyService } from '@/services/my-domain/my-service.js';
 
 ## Checklist
 
-- [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.transform()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`)
+- [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`). Output schemas cannot use `.transform()`. An input transform advertises its input type.
 - [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
 - [ ] Optional inputs wrapped in `blankAsUnset`; lists through `listInput` / `vocabularyListInput` / `requiredListInput`; recids through `recidInput`
 - [ ] Every portal request goes through `CernOpenDataService` with the call's one `startBudget()`; no `fetch` in a handler

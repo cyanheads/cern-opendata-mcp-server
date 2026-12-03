@@ -11,6 +11,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { AvailabilityCountsSchema } from '@/mcp-server/record-schema.js';
 import { getCernOpenDataService } from '@/services/cern-opendata/cern-opendata-service.js';
+import { recidAlias } from '@/services/cern-opendata/identifiers.js';
 import { definedOnly, recordUrl } from '@/services/cern-opendata/normalize.js';
 import {
   countOf,
@@ -299,18 +300,28 @@ export const listFiles = tool('cern_opendata_list_files', {
     );
     startListEnrichment(ctx, limit);
     const indexKey = input.index ?? null;
+    const differentCursor = (cursor: FilesCursor) =>
+      ctx.fail(
+        'invalid_cursor',
+        `This cursor was issued for record ${oneLine(cursor.r)}${cursor.i ? ` index ${oneLine(cursor.i)}` : ''}, not for this recid and index.`,
+        { recid: input.recid, index: indexKey },
+      );
 
     let cursor: FilesCursor | undefined;
     if (input.cursor !== undefined) {
       cursor = decodeCursor(input.cursor);
-      if (!cursor || cursor.r !== input.recid || cursor.i !== indexKey) {
+      if (!cursor) {
         throw ctx.fail(
           'invalid_cursor',
-          cursor
-            ? `This cursor was issued for record ${oneLine(cursor.r)}${cursor.i ? ` index ${oneLine(cursor.i)}` : ''}, not for this recid and index.`
-            : 'The cursor does not decode; it is not a next_cursor this tool issued.',
+          'The cursor does not decode; it is not a next_cursor this tool issued.',
           { recid: input.recid, index: indexKey },
         );
+      }
+      if (
+        cursor.i !== indexKey ||
+        (cursor.r !== input.recid && cursor.r !== recidAlias(input.recid)?.recid)
+      ) {
+        throw differentCursor(cursor);
       }
     }
 
@@ -345,6 +356,10 @@ export const listFiles = tool('cern_opendata_list_files', {
       indexes = [lookup.listing.index];
     }
 
+    // Old cursors name the supplied alias. New ones name the verified canonical record.
+    if (cursor && cursor.r !== input.recid && cursor.r !== record.recid) {
+      throw differentCursor(cursor);
+    }
     const indexCount = manifest?.indexes.length ?? 0;
     const total = indexCount + scopeFiles.length;
     const cursorOffset = cursor?.o ?? 0;
@@ -444,7 +459,7 @@ export const listFiles = tool('cern_opendata_list_files', {
       has_more: hasMore,
       next_cursor: hasMore
         ? encodeCursor({
-            r: input.recid,
+            r: record.recid,
             i: indexKey,
             o: nextOffset,
             ...(manifest ? { v: 2 } : {}),

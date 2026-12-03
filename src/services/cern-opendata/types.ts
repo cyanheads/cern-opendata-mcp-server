@@ -78,6 +78,7 @@ export interface RawMetadata {
   distribution?: {
     availability?: string;
     formats?: string[];
+    number_entries?: number;
     number_events?: number;
     number_files?: number;
     size?: number;
@@ -350,6 +351,7 @@ export interface SearchHit {
   formats?: string[];
   /** The recid for records, the slug for docs and news. */
   id: string;
+  number_entries?: number;
   number_events?: number;
   number_files?: number;
   portal_url: string;
@@ -499,6 +501,7 @@ export interface RecordShape extends ProductionMetadata {
   date_reprocessed?: string;
   distribution?: {
     formats: string[];
+    number_entries?: number;
     number_events?: number;
     number_files?: number;
     size_in_bytes?: number;

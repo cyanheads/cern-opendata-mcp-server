@@ -250,6 +250,14 @@ describe('cern_opendata_get_analysis_env input', () => {
     },
   );
 
+  it('uses the canonical recid for an alias and the linked-record query', async () => {
+    const { http } = serve({ docs: DOCS });
+    const result = await run({ recid: 'cms-9001' });
+    expect(success(result).recid).toBe('9001');
+    expect(textOf(result)).toContain('## Analysis environment for record 9001');
+    expect(requestedUrls(http)[2]?.searchParams.get('q')).toMatch(/^use_with\.links\.recid:9001\b/);
+  });
+
   it.each([
     [''],
     ['   '],
@@ -348,6 +356,35 @@ describe('cern_opendata_get_analysis_env requests', () => {
 });
 
 describe('cern_opendata_get_analysis_env result', () => {
+  it.each([
+    {
+      release: undefined,
+      steps: [null, { release: ' ' }, { release: 'DaVinci.v39' }],
+      points: true,
+    },
+    { release: 'Analysis.v2', steps: [{ release: 'Production.v1' }], points: false },
+    { release: undefined, steps: [{ release: ' ' }, { release: 21 }, {}], points: false },
+  ])(
+    'points to published production releases only when analysis release is absent ($points)',
+    async ({ release, steps, points }) => {
+      const record = withLinks('28064', [{ url: '/docs/absent' }], {
+        system_details: { release },
+        methodology: { steps },
+      });
+      const { http } = serve({ records: { '28064': record } });
+      const wire = await run({ recid: '28064' });
+      const data = success(wire);
+      expect(data.software.release).toBe(release);
+      expect(data.notice).toContain('absent');
+      expect(http.calls).toHaveLength(3);
+      const text = wire.content.map((_, i) => textOf(wire, i)).join('\n');
+      for (const surface of [data.notice ?? '', text]) {
+        expect(surface.includes('methodology_steps[].release')).toBe(points);
+        if (points) expect(surface).toContain('cern_opendata_get_records with ids ["28064"]');
+      }
+    },
+  );
+
   it('assembles the software environment of the record, the type and the license note', async () => {
     serve({ docs: DOCS });
     const result = success(await run({ recid: '9001' }));

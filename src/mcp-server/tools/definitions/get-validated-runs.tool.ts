@@ -70,12 +70,9 @@ function runRangeOf(runNumbers: unknown): { first: number; last: number } | unde
   };
 }
 
-/** Whether the list covers a run period the dataset does not state (every period, when it states none). */
-function spansBeyond(
-  list: ValidatedRunList,
-  datasetPeriods: readonly string[] | undefined,
-): boolean {
-  const own = new Set(datasetPeriods?.map((p) => p.toLowerCase()));
+/** Whether the list covers a period outside the supplied periods. */
+function spansBeyond(list: ValidatedRunList, periods: readonly string[] | undefined): boolean {
+  const own = new Set(periods?.map((p) => p.toLowerCase()));
   return list.run_periods.some((p) => !own.has(p.toLowerCase()));
 }
 
@@ -306,7 +303,7 @@ function toSelected(list: ValidatedRunList): z.infer<typeof SelectedListSchema> 
 export const getValidatedRuns = tool('cern_opendata_get_validated_runs', {
   title: 'Get CMS Validated Runs',
   description:
-    'Get a CMS validated-run (good-run) list, which certifies the luminosity sections that are good for physics in each run. Select it by a CMS collision dataset recid, a validated-run list recid, or a run period such as Run2012B (give exactly one of recid and run_period). Choose the full validation or the muons-only variant, and narrow to a run range; a dataset recid defaults the range to the first and last run the dataset lists. Returns the runs with their luminosity-section ranges and the list file download URL. CMS only.',
+    'Get a CMS validated-run (good-run) list, which certifies the luminosity sections that are good for physics in each run. Select it by a CMS collision dataset recid, a validated-run list recid, or a run period such as Run2012B (give exactly one of recid and run_period). A run period can select a list covering several periods. Use run_min and run_max to filter its runs. A dataset recid defaults the range to the first and last run the dataset lists. Choose the full validation or the muons-only variant. Returns the runs with their luminosity-section ranges and the list file download URL. CMS only.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     recid: blankAsUnset(recidInput().optional()).describe(
@@ -318,7 +315,7 @@ export const getValidatedRuns = tool('cern_opendata_get_validated_runs', {
         z.string().max(40).optional(),
       ),
     ).describe(
-      'A CMS run period such as Run2012B, matched case-insensitively; 2012B also matches Run2012B. Give this or recid. cern_opendata_list_reference with topic run_periods lists them.',
+      'Select certification lists covering a CMS run period such as Run2012B, matched case-insensitively. 2012B also matches Run2012B. A list may cover additional periods. Set run_min and run_max to filter the returned runs. Give this or recid. cern_opendata_list_reference with topic run_periods lists the periods.',
     ),
     variant: blankAsUnset(z.enum(['full', 'muons_only']).optional()).describe(
       'full (every detector certified) or muons_only (certified for muon physics). Omitted: a list recid is used as named; a dataset recid or run_period selects full.',
@@ -457,7 +454,9 @@ export const getValidatedRuns = tool('cern_opendata_get_validated_runs', {
       }
     } else {
       const { recid: selectedRecid } = selection;
-      const named = lists.find((list) => list.recid === selectedRecid);
+      const exactList = lists.find((list) => list.recid === selectedRecid);
+      const hit = exactList ? null : await service.findRecord(selectedRecid, budget, ctx);
+      const named = exactList ?? lists.find((list) => list.recid === hit?.recid);
       if (named) {
         selector = `list ${noticeValue(named.recid)}`;
         if (input.variant === undefined || input.variant === named.variant) {
@@ -477,15 +476,13 @@ export const getValidatedRuns = tool('cern_opendata_get_validated_runs', {
           );
         }
       } else {
-        const datasetRecid = selectedRecid;
-        selector = `record ${datasetRecid}`;
-        const hit = await service.findRecord(datasetRecid, budget, ctx);
         if (!hit) {
-          throw ctx.fail('record_not_found', `No record has recid ${datasetRecid}.`, {
-            recid: datasetRecid,
+          throw ctx.fail('record_not_found', `No record has recid ${selectedRecid}.`, {
+            recid: selectedRecid,
           });
         }
-        const meta = hit.metadata;
+        const { recid: datasetRecid, metadata: meta } = hit;
+        selector = `record ${datasetRecid}`;
         dataset = definedOnly<DatasetOut>({
           recid: datasetRecid,
           title: str(meta.title),
@@ -561,7 +558,21 @@ export const getValidatedRuns = tool('cern_opendata_get_validated_runs', {
     const next = inRange[limit];
 
     const listRecid = noticeValue(selected.recid);
-    if (dataset && defaulted) {
+    const selectedPeriod =
+      selection.kind === 'run_period' ? periodIn(selected, selection.runPeriod) : undefined;
+    if (selectedPeriod !== undefined && spansBeyond(selected, [selectedPeriod])) {
+      let scope = 'No run bounds were applied.';
+      if (runMin !== undefined && runMax !== undefined) {
+        scope = `Runs are filtered from ${runMin} through ${runMax}.`;
+      } else if (runMin !== undefined) {
+        scope = `Runs are filtered from ${runMin} onward.`;
+      } else if (runMax !== undefined) {
+        scope = `Runs are filtered through ${runMax}.`;
+      }
+      fragments.push(
+        `Run period ${noticeValue(selectedPeriod)} selected list ${listRecid}, which covers ${noticeList(selected.run_periods)}. ${scope} To narrow to a specific period, use a dataset recid from that period or set both run_min and run_max.`,
+      );
+    } else if (dataset && defaulted) {
       fragments.push(
         `Runs are limited to ${defaulted.first}–${defaulted.last}, the first and last run record ${dataset.recid} lists; list ${listRecid} covers ${noticeList(selected.run_periods)}. For the whole list, call cern_opendata_get_validated_runs with recid ${listRecid}.`,
       );

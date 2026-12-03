@@ -100,12 +100,16 @@ const titleQuery = (path: string): string =>
     : `title:"${PATH_TITLE_PREFIX}${path}" OR ${titleTerm(`${PATH_TITLE_PREFIX}${path} (`)}*`;
 
 /**
- * The query sent: an `HLT_` path as given; any other path anchored on the
- * record title, or with `HLT_` prepended (Decision 20). A bare term would match
- * every indexed word, dataset names and abstract text included.
+ * HLT names are whole tokens in the analyzed title. Lowercase the prefix
+ * pattern as well as exact terms so wildcards match the indexed tokens.
+ * Non-HLT names retain a case-sensitive match on the full title (Decision 20).
  */
-const pathQuery = (path: string): string =>
-  path.startsWith('HLT_') ? path : `${titleQuery(path)} OR HLT_${path}`;
+function pathQuery(path: string): string {
+  const hasHltPrefix = path.startsWith('HLT_');
+  const hltName = hasHltPrefix ? path : `HLT_${path}`;
+  const hltQuery = `title.tokens:${hltName.toLowerCase()}`;
+  return hasHltPrefix ? hltQuery : `${titleQuery(path)} OR ${hltQuery}`;
+}
 
 /**
  * Split a trailing `_v<n>` / `_v*` off the path (the records list versions as
@@ -242,9 +246,19 @@ function renderTrigger(trigger: TriggerOut): string[] {
   const datasets = trigger.datasets?.length
     ? ` (${inlineList(trigger.datasets)} ${several ? 'datasets' : 'dataset'})`
     : '';
+  const datasetFact =
+    trigger.dataset === undefined
+      ? `${several ? '**Datasets:**' : '**Dataset:**'} ${inlineList(trigger.datasets)}`
+      : `**Dataset:** ${inline(trigger.dataset)}`;
+  const distinctDatasets =
+    trigger.dataset !== undefined &&
+    trigger.datasets?.length &&
+    (several || trigger.datasets[0] !== trigger.dataset)
+      ? ` · **Datasets:** ${inlineList(trigger.datasets)}`
+      : '';
   const lines = [
     `### ${inlineOrNA(trigger.path)}${datasets}, ${inlineOrNA(trigger.year)}`,
-    `**Recid:** ${inline(trigger.recid)} · **Year:** ${inlineOrNA(trigger.year)} · ${several ? '**Datasets:**' : '**Dataset:**'} ${inlineList(trigger.datasets)} · **Portal:** ${printUrl(trigger.portal_url)}`,
+    `**Recid:** ${inline(trigger.recid)} · **Year:** ${inlineOrNA(trigger.year)} · ${datasetFact}${distinctDatasets} · **Portal:** ${printUrl(trigger.portal_url)}`,
     renderSeen('First seen', trigger.first_seen),
     renderSeen('Last seen', trigger.last_seen),
     `**Trigger list record:** ${inlineOrNA(trigger.trigger_list_recid)} · **Parsed:** ${trigger.parsed ? 'yes' : 'no'}`,
@@ -274,7 +288,7 @@ function renderTrigger(trigger: TriggerOut): string[] {
 export const searchTriggerPaths = tool('cern_opendata_search_trigger_paths', {
   title: 'Search CMS Trigger Paths',
   description:
-    'Look up CMS High-Level Trigger paths by exact name (HLT_IsoMu24) or prefix pattern (HLT_IsoMu*), optionally for one data-taking year. Paths outside the HLT_ family, such as AlCa_EcalPi0, DST_ and DQM_ paths, output modules and HLTriggerFinalPath, are found by their own names, in the case given. Each match is a per-year path record parsed into the primary datasets its title names, the first and last run the path was seen online, per-version run ranges, the L1 seed, and links to the HLT menu records. Covers CMS open data from 2011-2016. Prescale factors are not returned: each HLT menu record holds a configuration file (cern_opendata_list_files with a menu_recid) whose PrescaleService block lists the prescale in each column of every path it prescales (a path it leaves out has prescale 1), and the CMS luminosity records (collection CMS-Luminosity-Information) hold prescale files that log which column applied by run and luminosity section.',
+    'Look up CMS High-Level Trigger paths by exact name (HLT_IsoMu24) or prefix pattern (HLT_IsoMu*) in the record title, optionally for one data-taking year. Paths outside the HLT_ family, such as AlCa_EcalPi0, DST_ and DQM_ paths, output modules and HLTriggerFinalPath, are found by their own names, in the case given. Each match is a per-year path record parsed into the primary datasets its title names, the first and last run the path was seen online, per-version run ranges, the L1 seed, and links to the HLT menu records. Covers CMS open data from 2011-2016. Prescale factors are not returned: each HLT menu record holds a configuration file (cern_opendata_list_files with a menu_recid) whose PrescaleService block lists the prescale in each column of every path it prescales (a path it leaves out has prescale 1), and the CMS luminosity records (collection CMS-Luminosity-Information) hold prescale files that log which column applied by run and luminosity section.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     path: z
@@ -289,7 +303,7 @@ export const searchTriggerPaths = tool('cern_opendata_search_trigger_paths', {
           ),
       )
       .describe(
-        'Trigger path name (HLT_IsoMu24, AlCa_EcalPi0) or prefix with one trailing wildcard (HLT_IsoMu*): a letter or digit, then letters, digits and underscores. A path starting HLT_ in any case is searched as given, with the prefix case fixed, and matches path names in any case. Any other path is matched against record path names in the case given, the whole name or, with a trailing *, its start (AlCa_EcalPi0, AlCa_*), and is also searched with HLT_ prepended (IsoMu24 finds HLT_IsoMu24, 60Jet10 finds HLT_60Jet10). A trailing version suffix (_v3 or _v*) is dropped, since records list versions as V<n>.',
+        'Trigger path name (HLT_IsoMu24, AlCa_EcalPi0) or prefix with one trailing wildcard (HLT_IsoMu*): a letter or digit, then letters, digits and underscores. Matches the path name in the record title. HLT_ names match case-insensitively. Unprefixed names match as given, case-sensitively, and with HLT_ prepended, case-insensitively (IsoMu24 finds HLT_IsoMu24, 60Jet10 finds HLT_60Jet10). A trailing version suffix (_v3 or _v*) is dropped, since records list versions as V<n>.',
       ),
     year: blankAsUnset(z.number().int().min(2000).max(2100).optional()).describe(
       'Data-taking year, such as 2012. Trigger records cover 2011-2016.',
@@ -305,7 +319,7 @@ export const searchTriggerPaths = tool('cern_opendata_search_trigger_paths', {
     effectiveQuery: z
       .string()
       .describe(
-        'The query sent, after normalization (version suffix dropped): an HLT_ path as given; any other path as title clauses matching it as a record path name, OR HLT_ plus the path.',
+        'The query sent after removing a version suffix. HLT_ names use a lowercased title.tokens clause. Unprefixed names also use case-sensitive title clauses for the name as given.',
       ),
   },
   errors: [

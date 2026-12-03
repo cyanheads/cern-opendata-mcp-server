@@ -46,8 +46,8 @@
   "user_config": {
     "clamp_limits": {
       "type": "boolean",
-      "title": "Clamp page limits",
-      "description": "Serve oversized page requests at the tool’s cap. Disable to reject them.",
+      "title": "Allow oversized requests",
+      "description": "Serve oversized pages at the tool's cap and accept up to 1,000 record IDs. Disable to reject oversized pages and limit record IDs to 100.",
       "default": true
     }
   }
