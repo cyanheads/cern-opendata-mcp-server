@@ -65,3 +65,26 @@ describe('findUnbalancedDelimiter', () => {
     expectLinearTime(make, findUnbalancedDelimiter, { maxMs: 50 });
   });
 });
+
+describe('findUnbalancedDelimiter on created/updated ranges', () => {
+  it.each([
+    '_created:[2026-10-01 TO 2026-11-30]',
+    '_created:[2026-11-01 TO *]',
+    '_created:[* TO 2026-11-01}',
+    '_created:{2026-11-01 TO *]',
+    '_created:{2024-11-01 TO 2025-01-01}',
+    '_updated:[2026-11-04T19:31:39 TO *]',
+    '_updated:[2026-11-04T19:31:39 TO 2026-11-04T19:35:34}',
+    '_created:[2026-11-01 TO *] AND _updated:[* TO 2026-12-01}',
+    '(_created:[2026-11-01 TO *] OR _updated:[2026-11-01 TO *]) muon',
+  ])('lets %s through', (query) => {
+    expect(findUnbalancedDelimiter(query)).toBeUndefined();
+  });
+
+  it.each([
+    ['_created:[2026-11-01 TO *', { character: '[', position: 10, problem: 'unclosed' }],
+    ['_updated:{* TO 2026-11-01', { character: '{', position: 10, problem: 'unclosed' }],
+  ])('still reports the unclosed range %s', (query, expected) => {
+    expect(findUnbalancedDelimiter(query)).toEqual(expected);
+  });
+});

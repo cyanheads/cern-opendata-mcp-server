@@ -1,8 +1,9 @@
 /**
  * @fileoverview The Record output schema shared by `cern_opendata_get_records`
  * (one entry of `records[]`) and the `cern-opendata://record/{recid}`
- * resource, and the record type schema and its text rendering shared with
- * `cern_opendata_search_records` and `cern_opendata_get_analysis_env`. Mirrors
+ * resource, the record type schema and its text rendering shared with
+ * `cern_opendata_search_records` and `cern_opendata_get_analysis_env`, and the
+ * portal timestamp fields shared with `cern_opendata_search_records`. Mirrors
  * `RecordShape` in the service types; strings are relayed as the portal sent
  * them, and absent upstream fields are omitted, never defaulted.
  * @module mcp-server/record-schema
@@ -47,6 +48,17 @@ export function renderRecordType({ primary, secondary }: z.infer<typeof RecordTy
   const label = primary === '' ? NOT_AVAILABLE : inline(primary);
   return secondary.length > 0 ? `${label} (${secondary.map(inline).join(', ')})` : label;
 }
+
+/** The portal's `created` and `updated`, shared by search hits and the Record shape. */
+export const portalTimestampsShape = {
+  created: z
+    .string()
+    .optional()
+    .describe(
+      "When the portal's current database stored the record, as sent; for records released before November 2024, an ingest date (mostly late 2024), not the release date.",
+    ),
+  updated: z.string().optional().describe("The record's last revision on the portal, as sent."),
+};
 
 /** The Record shape (one `cern_opendata_get_records` entry, or the record resource). */
 export const RecordSchema = z
@@ -109,6 +121,7 @@ export const RecordSchema = z
     doi: z.string().optional().describe('DOI to cite, such as 10.7483/OPENDATA.CMS.YLIC.86ZZ.'),
     date_published: z.string().optional().describe('Publication date on the portal.'),
     date_reprocessed: z.string().optional().describe('Reprocessing date, for reprocessed data.'),
+    ...portalTimestampsShape,
     availability: z
       .string()
       .optional()

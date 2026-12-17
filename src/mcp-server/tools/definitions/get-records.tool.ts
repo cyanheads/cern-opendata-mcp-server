@@ -13,7 +13,11 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { ATTR_MCP_TOOL_NAME, createCounter } from '@cyanheads/mcp-ts-core/utils';
 import { getServerConfig } from '@/config/server-config.js';
 import { RecordSchema, renderRecordType } from '@/mcp-server/record-schema.js';
-import { getCernOpenDataService } from '@/services/cern-opendata/cern-opendata-service.js';
+import {
+  fittingShare,
+  getCernOpenDataService,
+  tooLargeSentence,
+} from '@/services/cern-opendata/cern-opendata-service.js';
 import { type ClassifiedId, classifyIdentifier } from '@/services/cern-opendata/identifiers.js';
 import { toRecord } from '@/services/cern-opendata/normalize.js';
 import {
@@ -27,8 +31,10 @@ import {
   inlineSpelling,
   NOT_AVAILABLE,
   noticeValue,
+  PORTAL_ORIGIN,
   printUrl,
 } from '@/services/cern-opendata/text.js';
+import type { ResponseTooLarge } from '@/services/cern-opendata/types.js';
 import { composeNotice } from '../enrichment.js';
 import { blankAsUnset, requiredListInput } from '../inputs.js';
 import { renderCrossSection, renderMethodologySteps } from '../render-production-metadata.js';
@@ -150,9 +156,16 @@ function renderRecord(record: RecordOut): string {
     lines.push(`**Authors:** ${authors.join('; ')}`);
   }
 
-  lines.push(
-    `**DOI:** ${inlineOrNA(record.doi)} · **Published:** ${inlineOrNA(record.date_published)}${record.date_reprocessed ? ` · **Reprocessed:** ${inline(record.date_reprocessed)}` : ''}`,
+  const dates = [
+    `**DOI:** ${inlineOrNA(record.doi)}`,
+    `**Published:** ${inlineOrNA(record.date_published)}`,
+  ];
+  if (record.date_reprocessed) dates.push(`**Reprocessed:** ${inline(record.date_reprocessed)}`);
+  dates.push(
+    `**Created:** ${inlineOrNA(record.created)}`,
+    `**Updated:** ${inlineOrNA(record.updated)}`,
   );
+  lines.push(dates.join(' · '));
   lines.push(
     `**Year:** ${inlineList(record.date_created)} · **Run period:** ${inlineList(record.run_period)}${record.run_numbers ? ` · **Run numbers:** ${inlineList(record.run_numbers)}` : ''}`,
   );
@@ -318,6 +331,35 @@ function responseNotice(records: readonly RecordOut[], unread: number): string |
   ]);
 }
 
+/**
+ * The `response_too_large` message and data for a lookup search that carried
+ * `ids` identifiers: the bytes declared and received, and a smaller count per
+ * call sized to the share that fits one call, or the portal for one id.
+ */
+function tooLargeFailure(
+  response: ResponseTooLarge,
+  ids: number,
+): { data: Record<string, number>; message: string } {
+  const fewer =
+    ids > 1 ? Math.min(ids - 1, Math.max(1, Math.floor(ids * fittingShare(response)))) : undefined;
+  const next =
+    fewer === undefined
+      ? `One identifier is the fewest a call looks up, so read this record on ${PORTAL_ORIGIN} instead.`
+      : `Call cern_opendata_get_records with at most ${countOf(fewer, 'identifier')} per call.`;
+  const { ceilingBytes, cut, declaredBytes, receivedBytes } = response;
+  const what = ids === 1 ? 'the record for 1 identifier' : `the records for ${ids} identifiers`;
+  return {
+    message: `${tooLargeSentence(response, what)} ${next}`,
+    data: {
+      ids,
+      ...(declaredBytes === undefined ? {} : { declared_bytes: declaredBytes }),
+      received_bytes: receivedBytes,
+      ...(cut === 'ceiling' ? { ceiling_bytes: ceilingBytes } : {}),
+      ...(fewer === undefined ? {} : { suggested_ids: fewer }),
+    },
+  };
+}
+
 export const getRecords = tool('cern_opendata_get_records', {
   title: 'Get CERN Open Data Records',
   description:
@@ -397,10 +439,18 @@ export const getRecords = tool('cern_opendata_get_records', {
     {
       reason: 'upstream_unreadable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'The portal answered with a body the server could not read: not JSON, missing the expected envelope, or over the byte ceiling (then data.retryable is false). Also raised when a search answers 404.',
+      when: 'The portal answered with a body the server could not read: not JSON, missing the expected envelope, or a 400 answer over the byte ceiling (then data.retryable is false); records over the ceiling are response_too_large. Also raised when a search answers 404.',
       recovery:
         'Call cern_opendata_get_records again in a minute; if it repeats, the portal is serving an error page or an oversized response, so read the same data on https://opendata.cern.ch instead.',
       thrownBy: 'service',
+    },
+    {
+      reason: 'response_too_large',
+      code: JsonRpcErrorCode.Timeout,
+      when: "The records for the looked-up ids were still arriving when the call's 50 s budget ran out, or their declared or received size passed the 64 MiB this server reads for one search; one documentation record can weigh megabytes. data carries ids (how many that search looked up), received_bytes, declared_bytes (when the portal declared a length), ceiling_bytes (when the ceiling was passed), and suggested_ids, a smaller count per call (absent for one id).",
+      recovery:
+        'Call cern_opendata_get_records again with at most suggested_ids identifiers per call, as given in this error; with one identifier, read that record on https://opendata.cern.ch instead.',
+      retryable: false,
     },
   ],
 
@@ -417,7 +467,15 @@ export const getRecords = tool('cern_opendata_get_records', {
     const unread = input.ids.slice(LOOKUP_CAP);
     const classified = lookedUp.map(classifyIdentifier);
     const service = getCernOpenDataService();
-    const { matches, missing } = await service.lookup(classified, service.startBudget(), ctx);
+    const { matches, missing } = await service.lookup(
+      classified,
+      service.startBudget(),
+      ctx,
+      (response, ids) => {
+        const { message, data } = tooLargeFailure(response, ids);
+        return ctx.fail('response_too_large', message, data, { cause: response.error });
+      },
+    );
     const resolved = matches.map((match) =>
       toRecord(match.hit, match.matchedInputs, offset, input.include_scripts),
     );

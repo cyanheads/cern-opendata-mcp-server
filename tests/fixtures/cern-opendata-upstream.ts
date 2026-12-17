@@ -1152,3 +1152,22 @@ export const isoMu24Hit2012 = triggerHit('6537', 'HLT_IsoMu24', ISOMU24_2012_ABS
 export const isoMu24Hit2016 = triggerHit('29551', 'HLT_IsoMu24', ISOMU24_2016_ABSTRACT, {
   year: '2016',
 });
+
+/** `created` and `updated` as the portal sends them beside `metadata` (record atlas-160011). */
+export const PORTAL_CREATED = '2026-11-04T19:31:39.153988+00:00';
+export const PORTAL_UPDATED = '2026-11-04T19:35:33.056874+00:00';
+
+/**
+ * `raw` with the hit-level timestamps every portal hit carries (the plain
+ * fixtures omit them): `stamps` as given, any value included, else both
+ * PORTAL_ values. A key left out of `stamps` stays absent.
+ */
+export function stampedHit(
+  raw: RawHit,
+  stamps: { created?: unknown; updated?: unknown } = {
+    created: PORTAL_CREATED,
+    updated: PORTAL_UPDATED,
+  },
+): RawHit {
+  return { ...raw, ...stamps } as RawHit;
+}

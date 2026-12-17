@@ -33,12 +33,16 @@ import {
   licensedDatasetHit,
   nestedOverflowAggregations,
   newsHit,
+  PORTAL_CREATED,
+  PORTAL_UPDATED,
   portalRoute,
+  prefixedDatasetHit,
   RANGE_ERROR_BODY,
   SYNTAX_ERROR_BODY,
   searchBody,
   softwareHit,
   sparseHit,
+  stampedHit,
   syntheticHits,
   WINDOW_ERROR_BODY,
 } from '../fixtures/cern-opendata-upstream.js';
@@ -98,7 +102,7 @@ describe('cern_opendata_search_records registration', () => {
     });
   });
 
-  it('declares the six error reasons with the right codes and the service-thrown ones marked', () => {
+  it('declares the seven error reasons with the right codes and the service-thrown ones marked', () => {
     const byReason = Object.fromEntries(
       (searchRecords.errors ?? []).map((entry) => [entry.reason, entry]),
     );
@@ -108,11 +112,18 @@ describe('cern_opendata_search_records registration', () => {
       'page_window_exceeded',
       'query_server_error',
       'rate_limited',
+      'response_too_large',
       'upstream_unreadable',
     ]);
     expect(byReason.query_server_error?.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
     expect(byReason.query_server_error).not.toHaveProperty('retryable');
     expect(byReason.query_server_error).not.toHaveProperty('severity');
+    expect(byReason.response_too_large).toMatchObject({
+      code: JsonRpcErrorCode.Timeout,
+      retryable: false,
+    });
+    expect(byReason.response_too_large).not.toHaveProperty('thrownBy');
+    expect(byReason.response_too_large).not.toHaveProperty('severity');
     expect(byReason.invalid_query?.code).toBe(JsonRpcErrorCode.ValidationError);
     expect(byReason.page_window_exceeded?.code).toBe(JsonRpcErrorCode.ValidationError);
     expect(byReason.invalid_range?.code).toBe(JsonRpcErrorCode.ValidationError);
@@ -2120,6 +2131,74 @@ describe('cern_opendata_search_records format', () => {
     expect(result.content).toHaveLength(2);
     expect(result.content.every((block) => block.type === 'text')).toBe(true);
   });
+});
+
+describe('cern_opendata_search_records created and updated', () => {
+  async function page(hits: Parameters<typeof searchBody>[0], input = {}) {
+    const { http } = serve(searchBody(hits, { total: hits.length }));
+    const result = await run(input);
+    return { http, data: success(result), text: textOf(result) };
+  }
+
+  /** The facts line of the hit whose id is `id`. */
+  const factsOf = (text: string, id: string) =>
+    text.split('\n').find((line) => line.startsWith(`**id:** ${id}`)) ?? '';
+
+  const stamps = `**created:** ${PORTAL_CREATED} · **updated:** ${PORTAL_UPDATED}`;
+
+  it('returns both unchanged on a hit and shows them on its facts line after published', async () => {
+    const { data, text } = await page([stampedHit(collisionDatasetHit)]);
+    expect(data.hits[0]).toMatchObject({ created: PORTAL_CREATED, updated: PORTAL_UPDATED });
+    expect(factsOf(text, '6004')).toContain(`**published:** 2014 · ${stamps} · **collections:**`);
+  });
+
+  it('carries them on documentation and prefixed-recid hits too', async () => {
+    const { data, text } = await page([stampedHit(docHit), stampedHit(prefixedDatasetHit)]);
+    for (const h of data.hits) {
+      expect(h).toMatchObject({ created: PORTAL_CREATED, updated: PORTAL_UPDATED });
+    }
+    expect(factsOf(text, 'cms-guide-docker')).toContain(stamps);
+    expect(factsOf(text, 'atlas-160006')).toContain(stamps);
+  });
+
+  it('omits both from a hit without them and shows neither, beside a hit that has them', async () => {
+    const { data, text } = await page([newsHit, stampedHit(collisionDatasetHit)]);
+    const [plain, stamped] = data.hits;
+    expect(plain).not.toHaveProperty('created');
+    expect(plain).not.toHaveProperty('updated');
+    expect(plain?.date_published).toBe('2026-03-01');
+    expect(factsOf(text, 'cms-releases-2026')).not.toMatch(/\*\*(?:created|updated):\*\*/);
+    expect(stamped).toMatchObject({ created: PORTAL_CREATED, updated: PORTAL_UPDATED });
+    expect(factsOf(text, '6004')).toContain(stamps);
+  });
+
+  it('keeps markup in a timestamp as received in structuredContent and inert in text', async () => {
+    const odd = '2024`\n# heading <b>x</b>';
+    const { data, text } = await page([
+      stampedHit(collisionDatasetHit, { created: odd, updated: PORTAL_UPDATED }),
+    ]);
+    expect(data.hits[0]?.created).toBe(odd);
+    expect(factsOf(text, '6004')).toContain('**created:** 2024` # heading &lt;b&gt;x&lt;/b&gt;');
+    expect(text).not.toContain('\n# heading');
+  });
+
+  it('describes created as the portal storage time with its 2024 ingest caveat, updated as the last revision', () => {
+    const shape = searchRecords.output.shape.hits.element.shape;
+    expect(shape.created.description).toMatch(/database/);
+    expect(shape.created.description).toMatch(/2024/);
+    expect(shape.created.description).toMatch(/not .*release date/);
+    expect(shape.updated.description).toMatch(/revis/);
+  });
+
+  it.each(['_created:[* TO 2026-11-01}', '_updated:[2026-11-04T19:31:39 TO *]'])(
+    'sends the range query %s to the portal unchanged and echoes it',
+    async (query) => {
+      const { http, data } = await page([], { query });
+      expect(http.calls).toHaveLength(1);
+      expect(paramsOf(http).get('q')).toBe(query);
+      expect(data.applied_filters.query).toBe(query);
+    },
+  );
 });
 
 function emptyFacets() {

@@ -16,14 +16,22 @@ import { listFiles } from '@/mcp-server/tools/definitions/list-files.tool.js';
 import { searchRecords } from '@/mcp-server/tools/definitions/search-records.tool.js';
 import { searchTriggerPaths } from '@/mcp-server/tools/definitions/search-trigger-paths.tool.js';
 import {
+  arriving,
+  bodyBytes,
   type ContractResult,
+  chunked,
+  DEADLINE_MESSAGE,
+  dataOf,
   disposeInstalledService,
   errorOf,
   installService,
   settle,
+  type TricklePlan,
   textOf,
+  trickleFetch,
 } from '../fixtures/cern-opendata-harness.js';
 import {
+  collisionDatasetHit,
   emptySearchBody,
   filesRecordBody,
   HTML_ERROR_PAGE,
@@ -32,6 +40,8 @@ import {
   portalRoute,
   recordBody,
   SYNTAX_ERROR_BODY,
+  searchBody,
+  syntheticHits,
 } from '../fixtures/cern-opendata-upstream.js';
 
 const MiB = 1024 * 1024;
@@ -44,6 +54,8 @@ interface Target {
   /** Byte ceiling of the route the tool reads. */
   limitBytes: number;
   name: string;
+  /** The reason a 200 over the ceiling fails with: a search the caller can shrink, or an unreadable record. */
+  overCeiling: 'response_too_large' | 'upstream_unreadable';
   route: (respond: Parameters<typeof portalRoute>[1]) => ReturnType<typeof portalRoute>;
   tool: string;
 }
@@ -60,6 +72,7 @@ const TARGETS: Target[] = [
     route: searchRoute,
     healthy: () => emptySearchBody,
     limitBytes: 64 * MiB,
+    overCeiling: 'response_too_large',
     input: (n) => ({ query: `q${n}` }),
   },
   {
@@ -68,6 +81,7 @@ const TARGETS: Target[] = [
     route: searchRoute,
     healthy: () => emptySearchBody,
     limitBytes: 64 * MiB,
+    overCeiling: 'response_too_large',
     input: (n) => ({ ids: [String(1000 + n)] }),
   },
   {
@@ -80,6 +94,7 @@ const TARGETS: Target[] = [
         recid: new URL(request.url).pathname.slice('/api/records/'.length),
       }),
     limitBytes: 32 * MiB,
+    overCeiling: 'upstream_unreadable',
     input: (n) => ({ recid: String(1000 + n) }),
   },
 ];
@@ -206,7 +221,7 @@ describe.each(TARGETS)('$name: upstream failures on the wire', (target) => {
     expect(errorOf(await settled(target)).data).toMatchObject({ reason: 'upstream_unreadable' });
   });
 
-  it('maps a declared content-length over the ceiling to non-retryable upstream_unreadable', async () => {
+  it('maps a declared content-length over the ceiling to its non-retryable reason, without reading it', async () => {
     const { http } = installService([
       target.route(
         () =>
@@ -218,12 +233,24 @@ describe.each(TARGETS)('$name: upstream failures on the wire', (target) => {
     ]);
     const result = await settled(target);
     const error = errorOf(result);
-    expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
-    expect(error.data).toMatchObject({
-      reason: 'upstream_unreadable',
-      retryable: false,
-      limitBytes: target.limitBytes,
-    });
+    if (target.overCeiling === 'response_too_large') {
+      expect(error.code).toBe(JsonRpcErrorCode.Timeout);
+      expect(error.data).toMatchObject({
+        reason: 'response_too_large',
+        retryable: false,
+        declared_bytes: target.limitBytes + 1,
+        received_bytes: 0,
+        ceiling_bytes: target.limitBytes,
+      });
+    } else {
+      expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+      expect(error.data).toMatchObject({
+        reason: 'upstream_unreadable',
+        retryable: false,
+        limitBytes: target.limitBytes,
+      });
+    }
+    expect(textOf(result)).toContain(`reason ${target.overCeiling}`);
     expect(textOf(result)).toContain('not retryable');
     expect(http.calls).toHaveLength(1);
   });
@@ -365,14 +392,25 @@ describe('search_records: a 500 on every attempt', () => {
 });
 
 describe('search_records: a streamed body over the 64 MiB ceiling', () => {
-  it('maps it to non-retryable upstream_unreadable after one request', async () => {
+  it('maps it to non-retryable response_too_large after one request, its undeclared length left out', async () => {
     const { http } = installService([searchRoute(() => oversizedResponse(64 * MiB))]);
     const result = await settled(TARGETS[0] as Target);
-    expect(errorOf(result).data).toMatchObject({
-      reason: 'upstream_unreadable',
+    const error = errorOf(result);
+    expect(error.code).toBe(JsonRpcErrorCode.Timeout);
+    expect(error.data).toMatchObject({
+      reason: 'response_too_large',
       retryable: false,
-      limitBytes: 64 * MiB,
+      limit: 10,
+      page: 1,
+      received_bytes: 64 * MiB + 1,
+      ceiling_bytes: 64 * MiB,
+      suggested_limit: 2,
+      suggested_page: 1,
     });
+    expect(error.data).not.toHaveProperty('declared_bytes');
+    expect(error.message).toBe(
+      `CERN Open Data sent more than the 64 MiB this server reads for one search for page 1 at limit 10; reading stopped at ${64 * MiB + 1} bytes. Call cern_opendata_search_records again with limit 2 and page 1, which starts at the same match.`,
+    );
     expect(http.calls).toHaveLength(1);
   });
 });
@@ -389,5 +427,213 @@ describe('list_files: a streamed body over the 32 MiB ceiling', () => {
       limitBytes: 32 * MiB,
     });
     expect(http.calls).toHaveLength(1);
+  });
+});
+
+/** Run `definition` with `input` on a service whose every request `plan` answers. */
+async function callWith(
+  definition: typeof searchRecords | typeof getRecords,
+  input: Record<string, unknown>,
+  plan: (request: number) => TricklePlan,
+): Promise<{ requests: number; result: ContractResult }> {
+  const http = trickleFetch((request) => plan(request));
+  installService([], { fetch: http.fetch });
+  const outcome = await settle(() =>
+    runToolContract(definition as typeof searchRecords, input as never),
+  );
+  if (!outcome.ok) throw outcome.error;
+  return { result: outcome.value, requests: http.startedAt.length };
+}
+
+describe('search_records: a page too large for one call', () => {
+  it('fails response_too_large naming the limit, both byte counts and a smaller page at the same match', async () => {
+    const { result, requests } = await callWith(
+      searchRecords,
+      { query: 'Higgs', limit: 1000, page: 3 },
+      () => arriving(10_000_000, 40_000_000),
+    );
+    expect(requests).toBe(1);
+    const error = errorOf(result);
+    expect(error.code).toBe(JsonRpcErrorCode.Timeout);
+    expect(error.data).toMatchObject({
+      reason: 'response_too_large',
+      retryable: false,
+      limit: 1000,
+      page: 3,
+      declared_bytes: 40_000_000,
+      received_bytes: 10_000_000,
+      suggested_limit: 250,
+      suggested_page: 9,
+    });
+    expect(error.data).not.toHaveProperty('ceiling_bytes');
+    expect(error.data).not.toHaveProperty('requested_limit');
+    expect(error.message).toBe(
+      "CERN Open Data was still sending page 3 at limit 1000 when this call's 50 s budget ran out: 10000000 of its 40000000 bytes had arrived. Call cern_opendata_search_records again with limit 250 and page 9, which starts at the same match.",
+    );
+    const text = textOf(result);
+    expect(text).toContain(error.message);
+    expect(text).toContain(
+      'Recovery: Call cern_opendata_search_records again with limit and page set to suggested_limit and suggested_page',
+    );
+    expect(text).toContain('reason response_too_large');
+    expect(text).toContain('not retryable');
+    expect(text).not.toContain('call again in a minute');
+  });
+
+  it('names the applied and the requested limit when a larger one was clamped', async () => {
+    const { result } = await callWith(searchRecords, { query: 'Higgs', limit: 99999 }, () =>
+      arriving(10_000_000, 40_000_000),
+    );
+    const error = errorOf(result);
+    expect(error.data).toMatchObject({
+      reason: 'response_too_large',
+      limit: 1000,
+      requested_limit: 99999,
+      page: 1,
+      suggested_limit: 250,
+      suggested_page: 1,
+    });
+    expect(error.message).toContain('page 1 at limit 1000 (the maximum; 99999 was requested) when');
+  });
+
+  it('names no smaller limit at limit 1 and points to filters', async () => {
+    const { result } = await callWith(searchRecords, { query: 'Higgs', limit: 1, page: 7 }, () =>
+      arriving(49_000, 2_624_319),
+    );
+    const error = errorOf(result);
+    expect(error.data).toMatchObject({
+      reason: 'response_too_large',
+      limit: 1,
+      page: 7,
+      declared_bytes: 2_624_319,
+      received_bytes: 49_000,
+    });
+    expect(error.data).not.toHaveProperty('suggested_limit');
+    expect(error.data).not.toHaveProperty('suggested_page');
+    expect(error.message).toBe(
+      "CERN Open Data was still sending page 7 at limit 1 when this call's 50 s budget ran out: 49000 of its 2624319 bytes had arrived. Limit 1 is the smallest page; narrow the search with filters such as experiment, type, file_type or year_from.",
+    );
+    expect(textOf(result)).not.toContain('call again in a minute');
+  });
+
+  it('reports a length the portal did not declare as unknown and sizes the smaller page at a quarter', async () => {
+    const { result } = await callWith(searchRecords, { query: 'Higgs', limit: 100, page: 2 }, () =>
+      arriving(49_000),
+    );
+    const error = errorOf(result);
+    expect(error.data).toMatchObject({
+      reason: 'response_too_large',
+      limit: 100,
+      page: 2,
+      received_bytes: 49_000,
+      suggested_limit: 25,
+      suggested_page: 5,
+    });
+    expect(error.data).not.toHaveProperty('declared_bytes');
+    expect(error.message).toBe(
+      "CERN Open Data was still sending page 2 at limit 100 when this call's 50 s budget ran out: 49000 bytes had arrived, of a length it did not declare. Call cern_opendata_search_records again with limit 25 and page 5, which starts at the same match.",
+    );
+  });
+
+  it('fails a declared length over the 64 MiB ceiling at once, sizing the smaller page from the ceiling', async () => {
+    const { result, requests } = await callWith(
+      searchRecords,
+      { query: 'Higgs', limit: 1000 },
+      () => new Response('{}', { headers: { 'content-length': String(128 * MiB) } }),
+    );
+    expect(requests).toBe(1);
+    const error = errorOf(result);
+    expect(error.data).toMatchObject({
+      reason: 'response_too_large',
+      limit: 1000,
+      page: 1,
+      declared_bytes: 128 * MiB,
+      received_bytes: 0,
+      ceiling_bytes: 64 * MiB,
+      suggested_limit: 500,
+      suggested_page: 1,
+    });
+    expect(error.message).toBe(
+      `CERN Open Data declared ${128 * MiB} bytes for page 1 at limit 1000, more than the 64 MiB this server reads for one search, so none of it was read. Call cern_opendata_search_records again with limit 500 and page 1, which starts at the same match.`,
+    );
+  });
+
+  it('returns the hits of a page whose body arrives over 40 s, from one request', async () => {
+    const { result, requests } = await callWith(
+      searchRecords,
+      { query: 'Higgs', limit: 3 },
+      () => ({
+        chunks: chunked(
+          bodyBytes(searchBody(syntheticHits(3), { total: 16_635 })),
+          40,
+          1_000,
+          1_000,
+        ),
+        end: true,
+      }),
+    );
+    expect(requests).toBe(1);
+    expect(dataOf<{ hits: unknown[] }>(result).hits).toHaveLength(3);
+  });
+
+  it('keeps retry_deadline_exceeded and its retry wording when headers never arrive', async () => {
+    const { result, requests } = await callWith(searchRecords, { query: 'Higgs' }, () => 'hang');
+    expect(requests).toBe(2);
+    const error = errorOf(result);
+    expect(error.code).toBe(JsonRpcErrorCode.Timeout);
+    expect(error.data).toMatchObject({ reason: 'retry_deadline_exceeded' });
+    expect(error.message).toBe(DEADLINE_MESSAGE);
+  });
+});
+
+describe('get_records: records too large for one call', () => {
+  const slugs = ['a-line', 'b-line', 'c-line', 'd-line'];
+
+  it('fails response_too_large naming the ids looked up and a smaller count', async () => {
+    const { result, requests } = await callWith(getRecords, { ids: slugs }, () =>
+      arriving(4_539_643, 9_079_286),
+    );
+    expect(requests).toBe(1);
+    const error = errorOf(result);
+    expect(error.code).toBe(JsonRpcErrorCode.Timeout);
+    expect(error.data).toMatchObject({
+      reason: 'response_too_large',
+      retryable: false,
+      ids: 4,
+      declared_bytes: 9_079_286,
+      received_bytes: 4_539_643,
+      suggested_ids: 2,
+    });
+    expect(error.message).toBe(
+      "CERN Open Data was still sending the records for 4 identifiers when this call's 50 s budget ran out: 4539643 of its 9079286 bytes had arrived. Call cern_opendata_get_records with at most 2 identifiers per call.",
+    );
+    const text = textOf(result);
+    expect(text).toContain(error.message);
+    expect(text).toContain(
+      'Recovery: Call cern_opendata_get_records again with at most suggested_ids identifiers per call',
+    );
+    expect(text).toContain('reason response_too_large');
+    expect(text).not.toContain('call again in a minute');
+  });
+
+  it('names no smaller count for one id', async () => {
+    const { result } = await callWith(getRecords, { ids: ['stripping21-b2xmumu-line'] }, () =>
+      arriving(49_000, 2_624_319),
+    );
+    const error = errorOf(result);
+    expect(error.data).toMatchObject({ reason: 'response_too_large', ids: 1 });
+    expect(error.data).not.toHaveProperty('suggested_ids');
+    expect(error.message).toBe(
+      "CERN Open Data was still sending the record for 1 identifier when this call's 50 s budget ran out: 49000 of its 2624319 bytes had arrived. One identifier is the fewest a call looks up, so read this record on https://opendata.cern.ch instead.",
+    );
+  });
+
+  it('returns a record whose search body arrives over 40 s, from one request', async () => {
+    const { result, requests } = await callWith(getRecords, { ids: ['6004'] }, () => ({
+      chunks: chunked(bodyBytes(searchBody([collisionDatasetHit])), 40, 1_000, 1_000),
+      end: true,
+    }));
+    expect(requests).toBe(1);
+    expect(dataOf<{ records: { id: string }[] }>(result).records).toHaveLength(1);
   });
 });

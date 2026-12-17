@@ -42,6 +42,8 @@ import {
   METHODOLOGY_5202_HTML,
   METHODOLOGY_5208_HTML,
   newsHit,
+  PORTAL_CREATED,
+  PORTAL_UPDATED,
   portalRoute,
   prefixedDatasetHit,
   richDatasetHit,
@@ -50,6 +52,7 @@ import {
   selectionCutHits,
   softwareHit,
   sparseHit,
+  stampedHit,
   syntheticHits,
 } from '../fixtures/cern-opendata-upstream.js';
 import {
@@ -105,11 +108,12 @@ describe('cern_opendata_get_records registration', () => {
     });
   });
 
-  it('declares the two shared service errors and invalid_body_offset, naming the tool in each recovery', () => {
+  it('declares the two shared service errors, invalid_body_offset and response_too_large, naming the tool in each recovery', () => {
     expect(getRecords.errors?.map((entry) => entry.reason)).toEqual([
       'invalid_body_offset',
       'rate_limited',
       'upstream_unreadable',
+      'response_too_large',
     ]);
     expect(getRecords.errors?.[0]).toMatchObject({
       code: JsonRpcErrorCode.ValidationError,
@@ -125,6 +129,11 @@ describe('cern_opendata_get_records registration', () => {
       code: JsonRpcErrorCode.ServiceUnavailable,
       thrownBy: 'service',
     });
+    expect(getRecords.errors?.[3]).toMatchObject({
+      code: JsonRpcErrorCode.Timeout,
+      retryable: false,
+    });
+    expect(getRecords.errors?.[3]).not.toHaveProperty('thrownBy');
     for (const entry of getRecords.errors ?? []) {
       expect(entry.recovery).toContain('cern_opendata_get_records');
     }
@@ -1812,6 +1821,95 @@ describe('cern_opendata_get_records lookup cache', () => {
     mutateEverything(before.content);
     expect(JSON.stringify(await run(ids))).toBe(snapshot);
     expect(http.calls).toHaveLength(1);
+  });
+});
+
+describe('cern_opendata_get_records created and updated', () => {
+  const stamps = `**Created:** ${PORTAL_CREATED} · **Updated:** ${PORTAL_UPDATED}`;
+
+  /** The `**DOI:**` line of the record whose heading is `title`. */
+  function datesLineOf(text: string, title: string): string {
+    const section = text.slice(text.indexOf(`## ${title}`));
+    return section.split('\n').find((line) => line.startsWith('**DOI:**')) ?? '';
+  }
+
+  it('returns both unchanged on a dataset and a documentation page, shown beside Published', async () => {
+    const dataset = stampedHit(collisionDatasetHit);
+    const doc = stampedHit(docHit, {
+      created: '2024-12-05T08:00:00.000001+00:00',
+      updated: PORTAL_UPDATED,
+    });
+    servePool([dataset, doc]);
+    const result = await run(['6004', 'cms-guide-docker']);
+    const [first, second] = success(result).records;
+    expect(first).toMatchObject({ created: PORTAL_CREATED, updated: PORTAL_UPDATED });
+    expect(second).toMatchObject({
+      created: '2024-12-05T08:00:00.000001+00:00',
+      updated: PORTAL_UPDATED,
+    });
+    const text = textOf(result);
+    expect(datesLineOf(text, inline(collisionDatasetHit.metadata.title ?? ''))).toBe(
+      `**DOI:** ${DOI} · **Published:** 2014 · ${stamps}`,
+    );
+    expect(datesLineOf(text, 'Docker containers for CMS open data')).toBe(
+      `**DOI:** Not available · **Published:** Not available · **Created:** 2024-12-05T08:00:00.000001+00:00 · **Updated:** ${PORTAL_UPDATED}`,
+    );
+  });
+
+  it('keeps the reprocessing date between Published and the timestamps', async () => {
+    servePool([stampedHit(richDatasetHit)]);
+    const text = textOf(await run('9001'));
+    expect(datesLineOf(text, 'Rich dataset /A/B/C')).toBe(
+      `**DOI:** 10.7483/OPENDATA.CMS.RICH.0001 · **Published:** 2024 · **Reprocessed:** 2025 · ${stamps}`,
+    );
+  });
+
+  it('omits both from a record without them, renders each as Not available, and never derives them', async () => {
+    servePool([newsHit, stampedHit(collisionDatasetHit, { created: PORTAL_CREATED })]);
+    const result = await run([String(newsHit.id), '6004']);
+    const [news, dataset] = success(result).records;
+    expect(news).not.toHaveProperty('created');
+    expect(news).not.toHaveProperty('updated');
+    expect(news?.date_published).toBe('2026-03-01');
+    expect(dataset).toMatchObject({ created: PORTAL_CREATED });
+    expect(dataset).not.toHaveProperty('updated');
+    const text = textOf(result);
+    expect(datesLineOf(text, 'CMS releases 2026 data')).toBe(
+      '**DOI:** Not available · **Published:** 2026-03-01 · **Created:** Not available · **Updated:** Not available',
+    );
+    expect(datesLineOf(text, inline(collisionDatasetHit.metadata.title ?? ''))).toBe(
+      `**DOI:** ${DOI} · **Published:** 2014 · **Created:** ${PORTAL_CREATED} · **Updated:** Not available`,
+    );
+  });
+
+  it('returns the same surfaces, timestamps included, when the lookup cache answers', async () => {
+    const { http } = servePool([stampedHit(collisionDatasetHit), stampedHit(docHit)]);
+    const ids = ['6004', 'cms-guide-docker'];
+    const fromPortal = await run(ids);
+    const fromCache = await run(ids);
+    expect(http.calls).toHaveLength(1);
+    expect(JSON.stringify(fromCache)).toBe(JSON.stringify(fromPortal));
+    for (const record of success(fromCache).records) {
+      expect(record).toMatchObject({ created: PORTAL_CREATED, updated: PORTAL_UPDATED });
+    }
+    expect(textOf(fromCache).split(stamps)).toHaveLength(3);
+  });
+
+  it('keeps markup in a timestamp as received in structuredContent and inert in text', async () => {
+    const odd = '2024`\n# heading <b>x</b>';
+    servePool([stampedHit(collisionDatasetHit, { created: PORTAL_CREATED, updated: odd })]);
+    const result = await run('6004');
+    expect(success(result).records[0]?.updated).toBe(odd);
+    expect(textOf(result)).toContain('**Updated:** 2024` # heading &lt;b&gt;x&lt;/b&gt;');
+    expect(textOf(result)).not.toContain('\n# heading');
+  });
+
+  it('describes created as the portal storage time with its 2024 ingest caveat, updated as the last revision', () => {
+    const shape = getRecords.output.shape.records.element.shape;
+    expect(shape.created.description).toMatch(/database/);
+    expect(shape.created.description).toMatch(/2024/);
+    expect(shape.created.description).toMatch(/not .*release date/);
+    expect(shape.updated.description).toMatch(/revis/);
   });
 });
 

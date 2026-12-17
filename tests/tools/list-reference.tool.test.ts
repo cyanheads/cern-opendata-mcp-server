@@ -239,3 +239,32 @@ describe('cern_opendata_list_reference format', () => {
     expect(result.content[0]?.type).toBe('text');
   });
 });
+
+describe('cern_opendata_list_reference query_syntax created and updated ranges', () => {
+  async function querySyntax() {
+    const result = await runToolContract(listReference, { topic: 'query_syntax' });
+    const [table] = topicsOf(result);
+    return { entries: table?.entries ?? [], text: textOf(result) };
+  }
+
+  it.each([
+    ['the _created range form', /^_created:\[\S+ TO \S+[\]}] /],
+    ['the _updated range form', /^_updated:\[\S+ TO \S+[\]}] /],
+    ['the exclusive } bound', /^_\w+:\[[^\]}]* TO [^\]}]*\} .*\}.*exclu/],
+    ['a time-of-day bound', /^_updated:\[\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d TO /],
+    ['that unprefixed created: matches nothing', /unprefixed created:.* match(?:es)? nothing/i],
+    ['that neither timestamp is a sort key', /^_created:(?=.*\bsort\b)(?=.*_created or _updated)/i],
+  ])('lists %s in structuredContent and text', async (_what, pattern) => {
+    const { entries, text } = await querySyntax();
+    const entry = entries.find(({ value, meaning }) => pattern.test(`${value} ${meaning}`));
+    expect(entry, String(pattern)).toBeDefined();
+    expect(text).toContain(`| ${inline(entry?.value ?? '')} | ${inline(entry?.meaning ?? '')} |`);
+  });
+
+  it('says what the created timestamp is and where it is returned', async () => {
+    const { entries } = await querySyntax();
+    const created = entries.find(({ value }) => value.startsWith('_created:'));
+    expect(created?.meaning).toMatch(/database stored/);
+    expect(created?.meaning).toMatch(/hits and records/);
+  });
+});

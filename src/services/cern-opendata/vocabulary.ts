@@ -619,6 +619,20 @@ export const REFERENCE_TABLES: readonly ReferenceTable[] = [
       },
       { value: 'distribution.number_files:>10000', meaning: 'Numeric comparison on a field.' },
       {
+        value: '_created:[2026-11-01 TO *]',
+        meaning:
+          "Records by the created timestamp on hits and records: when the portal's current database stored them, so records released before November 2024 carry an ingest date, mostly late 2024. [ ] bounds are inclusive and * is open. Unprefixed created: and updated: match nothing. A sort on _created or _updated is ignored; filter with a range instead.",
+      },
+      {
+        value: '_updated:[* TO 2026-11-01}',
+        meaning:
+          'Records by the updated timestamp, their last revision. A } or { bound excludes its endpoint.',
+      },
+      {
+        value: '_updated:[2026-11-04T19:31:39 TO *]',
+        meaning: 'A bound can carry a time of day, read as UTC.',
+      },
+      {
         value: 'HLT_IsoMu*',
         meaning:
           'Trailing wildcard on a bare term. title is stored as one whole-title term, so title:HLT_IsoMu* matches nothing (trigger titles begin "High-Level Trigger path information").',

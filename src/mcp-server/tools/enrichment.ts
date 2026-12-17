@@ -79,6 +79,32 @@ export function composeNotice(fragments: readonly (string | undefined)[]): strin
   return parts.length > 0 ? oneLine(parts.join(' ')) : undefined;
 }
 
+/** The divisors of the 10,000-match window, ascending: the limits whose pages tile it. */
+const WINDOW_DIVISORS = Array.from({ length: PAGE_WINDOW }, (_, i) => i + 1).filter(
+  (n) => PAGE_WINDOW % n === 0,
+);
+
+/**
+ * A smaller page starting at the same match as `page` does at `limit`: the
+ * largest limit, at most `bound` and at least 1, that divides both the
+ * 10,000-match window and the page's start offset, with the page it starts.
+ * Undefined at limit 1, the smallest.
+ */
+export function smallerPage(
+  limit: number,
+  page: number,
+  bound: number,
+): { limit: number; page: number } | undefined {
+  if (limit <= 1) return;
+  const offset = (page - 1) * limit;
+  const cap = Math.min(limit - 1, Math.max(1, Math.floor(bound)));
+  let smaller = 1;
+  for (const divisor of WINDOW_DIVISORS) {
+    if (divisor <= cap && offset % divisor === 0) smaller = divisor;
+  }
+  return { limit: smaller, page: offset / smaller + 1 };
+}
+
 /**
  * The notice for the last page a search pages to at this limit. When the limit
  * divides 10,000 the page ends at match 10,000 and only narrowing reaches
@@ -100,9 +126,9 @@ export function lastPageNotice(
   if (to >= end) {
     return `${showing}; this is the last page within the first 10,000 matches, the deepest the portal pages to. ${narrow} to reach the rest.`;
   }
-  // Both tool caps divide the window, so a sufficient divisor exists at or below each cap.
-  let tail = Math.max(10, PAGE_WINDOW - to);
-  while (PAGE_WINDOW % tail !== 0) tail += 1;
+  // The smallest window divisor that reaches the end; the window itself always does.
+  const reach = Math.max(10, PAGE_WINDOW - to);
+  const tail = WINDOW_DIVISORS.find((divisor) => divisor >= reach) ?? PAGE_WINDOW;
   const tailFrom = Math.max(PAGE_WINDOW - tail + 1, from);
   const rest = to + 1 === end ? `match ${end}` : `matches ${to + 1}–${end}`;
   const shown =

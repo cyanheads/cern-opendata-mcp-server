@@ -24,11 +24,14 @@ import {
   hit,
   jsonResponse,
   licensedDatasetHit,
+  PORTAL_CREATED,
+  PORTAL_UPDATED,
   portalRoute,
   prefixedCmsHit,
   SYNTAX_ERROR_BODY,
   searchBody,
   sparseHit,
+  stampedHit,
 } from '../fixtures/cern-opendata-upstream.js';
 import {
   lhcbHit28004,
@@ -301,6 +304,31 @@ describe('cern-opendata://record/{recid} read', () => {
       },
     ]);
     expect((await read('77')).title).toBe('A &amp; B <i>x</i>');
+  });
+});
+
+describe('cern-opendata://record/{recid} created and updated', () => {
+  it('returns both unchanged, as cern_opendata_get_records does, from the portal and from the cache', async () => {
+    const { http } = servePool([stampedHit(collisionDatasetHit), stampedHit(prefixedCmsHit)]);
+    for (const recid of ['6004', 'cms-93956']) {
+      const fromResource = await read(recid);
+      expect(fromResource, recid).toMatchObject({
+        created: PORTAL_CREATED,
+        updated: PORTAL_UPDATED,
+      });
+      expect(fromResource).toEqual(expect.schemaMatching(recordResource.output as never));
+      const viaTool = await runToolContract(getRecords, { ids: [recid] });
+      const [fromTool] = (viaTool.structuredContent as { records: unknown[] }).records;
+      expect(fromTool, recid).toEqual(fromResource);
+    }
+    expect(http.calls).toHaveLength(2);
+  });
+
+  it('omits both from a record that carries none', async () => {
+    servePool([collisionDatasetHit]);
+    const record = await read('6004');
+    expect(record).not.toHaveProperty('created');
+    expect(record).not.toHaveProperty('updated');
   });
 });
 

@@ -128,9 +128,13 @@ export interface RawMetadata {
 
 /** One search hit, a record GET body, or a doc GET body. */
 export interface RawHit {
+  /** When the portal's current database stored the record (`2026-11-04T19:31:39.153988+00:00`). */
+  created?: string;
   /** recid for records; slug for docs and news. */
   id: string | number;
   metadata: RawMetadata;
+  /** The record's last revision on the portal, in the same form as `created`. */
+  updated?: string;
 }
 
 /** A terms bucket; the `type` facet nests a `subtype` terms aggregation, `category` a `subcategory` one. */
@@ -224,6 +228,24 @@ export type SearchOutcome =
   | { kind: 'page'; page: SearchPage }
   | { kind: 'rejected'; rejection: SearchRejection }
   | { kind: 'server_error'; error: McpError };
+
+/**
+ * A search response too large for one call: still arriving when the call's
+ * deadline ran out (`deadline`), or declared or counted past the search
+ * route's byte ceiling (`ceiling`). `search()` hands it to a caller that can
+ * ask for less, whose error replaces `error`.
+ */
+export interface ResponseTooLarge {
+  /** The search route's byte ceiling. */
+  ceilingBytes: number;
+  cut: 'ceiling' | 'deadline';
+  /** The `content-length` the portal sent; absent when it declared none. */
+  declaredBytes?: number;
+  /** The error the request ended on: the deadline expiry or the ceiling refusal. */
+  error: McpError;
+  /** Body bytes received when the read stopped. */
+  receivedBytes: number;
+}
 
 /** A hit matched to the lookup inputs that resolved to it. */
 export interface LookupMatch {
@@ -344,6 +366,8 @@ export interface SearchHit {
   collections?: string[];
   collision_energy?: string;
   collision_type?: string;
+  /** The hit's `created`, as sent. */
+  created?: string;
   date_created?: string[];
   date_published?: string;
   doi?: string;
@@ -363,6 +387,8 @@ export interface SearchHit {
   title?: string;
   title_additional?: string;
   type: RecordType;
+  /** The hit's `updated`, as sent. */
+  updated?: string;
 }
 
 /**
@@ -495,6 +521,8 @@ export interface RecordShape extends ProductionMetadata {
   collections?: string[];
   collision_energy?: string;
   collision_type?: string;
+  /** The hit's `created`, as sent. */
+  created?: string;
   dataset_semantics?: { html_url?: string; json_url?: string };
   date_created?: string[];
   date_published?: string;
@@ -533,6 +561,8 @@ export interface RecordShape extends ProductionMetadata {
   title?: string;
   title_additional?: string;
   type: RecordType;
+  /** The hit's `updated`, as sent. */
+  updated?: string;
   usage_html?: string;
   use_with_html?: string;
   validation_html?: string;

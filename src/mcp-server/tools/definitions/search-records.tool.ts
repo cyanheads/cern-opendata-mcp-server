@@ -8,11 +8,17 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { RecordTypeSchema, renderRecordType } from '@/mcp-server/record-schema.js';
 import {
+  portalTimestampsShape,
+  RecordTypeSchema,
+  renderRecordType,
+} from '@/mcp-server/record-schema.js';
+import {
+  fittingShare,
   getCernOpenDataService,
   isPageWindowRejection,
   PAGE_WINDOW,
+  tooLargeSentence,
 } from '@/services/cern-opendata/cern-opendata-service.js';
 import {
   definedOnly,
@@ -33,7 +39,7 @@ import {
   noticeValue,
   printUrl,
 } from '@/services/cern-opendata/text.js';
-import type { SearchParams, SortKey } from '@/services/cern-opendata/types.js';
+import type { ResponseTooLarge, SearchParams, SortKey } from '@/services/cern-opendata/types.js';
 import {
   PARAM_TOPIC,
   SEARCHABLE_TYPE_PRIMARIES,
@@ -47,6 +53,7 @@ import {
   finishListEnrichment,
   lastPageNotice,
   listEnrichment,
+  smallerPage,
   startListEnrichment,
 } from '../enrichment.js';
 import {
@@ -99,6 +106,7 @@ const SearchHitSchema = z
     ),
     doi: z.string().optional().describe('DOI to cite.'),
     date_published: z.string().optional().describe('Publication date on the portal.'),
+    ...portalTimestampsShape,
     availability: z
       .string()
       .optional()
@@ -292,6 +300,38 @@ function delimiterProblem({ character, position, problem }: DelimiterProblem): s
   }
 }
 
+/**
+ * The `response_too_large` message and data for page `page` at the applied
+ * `limit` (`requested` when a larger one was clamped): the bytes declared and
+ * received, and a smaller page sized to the share that fits one call and
+ * starting at the same match, or filters at limit 1.
+ */
+function tooLargeFailure(
+  response: ResponseTooLarge,
+  limit: number,
+  page: number,
+  requested: number | undefined,
+): { data: Record<string, number>; message: string } {
+  const smaller = smallerPage(limit, page, limit * fittingShare(response));
+  const applied = `limit ${limit}${requested === undefined ? '' : ` (the maximum; ${requested} was requested)`}`;
+  const next = smaller
+    ? `Call cern_opendata_search_records again with limit ${smaller.limit} and page ${smaller.page}, which starts at the same match.`
+    : 'Limit 1 is the smallest page; narrow the search with filters such as experiment, type, file_type or year_from.';
+  const { ceilingBytes, cut, declaredBytes, receivedBytes } = response;
+  return {
+    message: `${tooLargeSentence(response, `page ${page} at ${applied}`)} ${next}`,
+    data: {
+      limit,
+      page,
+      ...(requested === undefined ? {} : { requested_limit: requested }),
+      ...(declaredBytes === undefined ? {} : { declared_bytes: declaredBytes }),
+      received_bytes: receivedBytes,
+      ...(cut === 'ceiling' ? { ceiling_bytes: ceilingBytes } : {}),
+      ...(smaller ? { suggested_limit: smaller.limit, suggested_page: smaller.page } : {}),
+    },
+  };
+}
+
 function joined(values: readonly string[]): string {
   return values.map(inline).join(', ');
 }
@@ -315,6 +355,8 @@ function renderHit(hit: HitOut): string[] {
     hit.availability ? `**availability:** ${inline(hit.availability)}` : '',
     hit.doi ? `**DOI:** ${inline(hit.doi)}` : '',
     hit.date_published ? `**published:** ${inline(hit.date_published)}` : '',
+    hit.created ? `**created:** ${inline(hit.created)}` : '',
+    hit.updated ? `**updated:** ${inline(hit.updated)}` : '',
     hit.collections ? `**collections:** ${joined(hit.collections)}` : '',
   ].filter(Boolean);
   const lines = [`### ${inline(hit.title ?? hit.id)}`];
@@ -530,6 +572,14 @@ export const searchRecords = tool('cern_opendata_search_records', {
       severity: 'notice',
     },
     {
+      reason: 'response_too_large',
+      code: JsonRpcErrorCode.Timeout,
+      when: "The page was still arriving when the call's 50 s budget ran out, or its declared or received size passed the 64 MiB this server reads for one search; a page's size follows the records it holds, not only limit. data carries limit, page, received_bytes, declared_bytes (when the portal declared a length), ceiling_bytes (when the ceiling was passed), and suggested_limit with suggested_page, a smaller page that starts at the same match (absent at limit 1).",
+      recovery:
+        'Call cern_opendata_search_records again with limit and page set to suggested_limit and suggested_page from this error; at limit 1, narrow the search with filters such as experiment, type or file_type instead.',
+      retryable: false,
+    },
+    {
       reason: 'rate_limited',
       code: JsonRpcErrorCode.RateLimited,
       when: "The portal's 60-a-minute budget is spent: it answered 429, or the request could not start within the call's deadline. data.retryAfter is set.",
@@ -541,7 +591,7 @@ export const searchRecords = tool('cern_opendata_search_records', {
     {
       reason: 'upstream_unreadable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'The portal answered with a body the server could not read: not JSON, missing the expected envelope, or over the byte ceiling (then data.retryable is false). Also raised when a search answers 404.',
+      when: 'The portal answered with a body the server could not read: not JSON, missing the expected envelope, or a 400 answer over the byte ceiling (then data.retryable is false); a page over the ceiling is response_too_large. Also raised when a search answers 404.',
       recovery:
         'Call cern_opendata_search_records again in a minute; if it repeats, the portal is serving an error page or an oversized response, so read the same data on https://opendata.cern.ch instead.',
       thrownBy: 'service',
@@ -667,6 +717,11 @@ export const searchRecords = tool('cern_opendata_search_records', {
       }),
       service.startBudget(),
       ctx,
+      (response) => {
+        const requested = limitFragment ? input.limit : undefined;
+        const { message, data } = tooLargeFailure(response, limit, input.page, requested);
+        return ctx.fail('response_too_large', message, data, { cause: response.error });
+      },
     );
 
     if (outcome.kind === 'server_error') {

@@ -12,11 +12,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CernOpenDataService } from '@/services/cern-opendata/cern-opendata-service.js';
 import type { Budget } from '@/services/cern-opendata/types.js';
 import {
+  arriving,
+  bodyBytes,
+  chunked,
+  DEADLINE_MESSAGE,
   failureOf,
   fakeClock,
   makeService,
   requestedUrls,
   settle,
+  type TricklePlan,
+  trickleFetch,
 } from '../../fixtures/cern-opendata-harness.js';
 import {
   docHit,
@@ -57,10 +63,6 @@ const recordFound = () =>
   searchRoute(jsonResponse(searchBody([filesSkippedHit(indexedRecordBody)])));
 const indexCalls = (http: ReturnType<typeof makeService>['http']) =>
   http.calls.filter((call) => new URL(call.request.url).pathname.includes('/file_index/'));
-
-/** The message every route but the record GET gives when the call's budget runs out. */
-const DEADLINE_MESSAGE =
-  "CERN Open Data did not answer within this call's 50 s budget; call again in a minute.";
 
 /** A body of exactly `bytes` bytes that is a valid doc envelope. */
 function docBodyOfSize(bytes: number): Uint8Array {
@@ -1535,6 +1537,377 @@ describe('per-call budget', () => {
       ),
     ).rejects.toMatchObject({ data: { reason: 'call_budget_exhausted' } });
     expect(http.calls).toHaveLength(1);
+  });
+});
+
+describe('a response whose headers have arrived', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  type Read = (
+    service: CernOpenDataService,
+    budget: Budget,
+    ctx: ReturnType<typeof createMockContext>,
+  ) => Promise<unknown>;
+  type TimedRoute = 'search' | 'doc' | 'file' | 'index';
+
+  /** Each route's read, its healthy body, and which URLs are that route's requests. */
+  const READS: Record<
+    TimedRoute | 'record',
+    { body: unknown; is: (url: string) => boolean; run: Read }
+  > = {
+    search: {
+      run: (s, b, c) => s.search({ size: 1 }, b, c),
+      body: searchBody([docHit], { total: 1 }),
+      is: (url) => new URL(url).pathname === '/api/records/',
+    },
+    doc: {
+      run: (s, b, c) => s.getDoc('x', b, c),
+      body: DOC_BODY,
+      is: (url) => url.includes('/api/docs/'),
+    },
+    file: {
+      run: (s, b, c) => s.getRunList('1002', 'k.txt', b, c),
+      body: RUN_LIST_BODY,
+      is: (url) => url.includes('/files/'),
+    },
+    index: {
+      run: (s, b, c) => s.getIndex('24464', 'k.json', b, c),
+      body: fileIndex('k.json', 1),
+      is: (url) => url.includes('/file_index/'),
+    },
+    record: {
+      run: (s, b, c) => s.getManifest('6004', b, c),
+      body: filesRecordBody,
+      is: (url) => /\/api\/records\/\d+$/.test(new URL(url).pathname),
+    },
+  };
+  const TIMED: TimedRoute[] = ['search', 'doc', 'file', 'index'];
+
+  /**
+   * A service whose route-under-test requests are answered by `plan` (by their
+   * own 0-based index); an index read's record search is answered at once.
+   */
+  function serviceFor(route: TimedRoute | 'record', plan: (request: number) => TricklePlan) {
+    const read = READS[route];
+    let routeRequests = 0;
+    const http = trickleFetch((_request, url) =>
+      read.is(url)
+        ? plan(routeRequests++)
+        : jsonResponse(searchBody([filesSkippedHit(indexedRecordBody)])),
+    );
+    const routeStarts = () =>
+      http.startedAt.filter((_at, i) => read.is(String(http.mock.mock.calls[i]?.[0])));
+    return { service: new CernOpenDataService({ fetch: http.fetch }), http, routeStarts, read };
+  }
+
+  it.each<TimedRoute | 'record'>([...TIMED, 'record'])(
+    '%s: a body that keeps arriving for 40 s finishes in one request',
+    async (route) => {
+      const { service, routeStarts, read } = serviceFor(route, () => ({
+        chunks: chunked(bodyBytes(READS[route].body), 40, 1_000, 1_000),
+        end: true,
+      }));
+      const settled = await settle(() =>
+        read.run(service, service.startBudget(), createMockContext()),
+      );
+      expect(settled.ok, settled.ok ? '' : String(settled.error)).toBe(true);
+      expect(routeStarts()).toHaveLength(1);
+    },
+  );
+
+  it('search: chunks 9,999 ms apart are never cut; a 10.5 s silence is', async () => {
+    const steady = serviceFor('search', () => ({
+      chunks: chunked(bodyBytes(READS.search.body), 4, 9_999, 9_999),
+      end: true,
+    }));
+    const kept = await settle(() =>
+      steady.read.run(steady.service, steady.service.startBudget(), createMockContext()),
+    );
+    expect(kept.ok).toBe(true);
+    expect(steady.routeStarts()).toHaveLength(1);
+
+    const gappy = serviceFor('search', (request) =>
+      request === 0
+        ? {
+            chunks: chunked(bodyBytes(READS.search.body), 2, 1_000, 10_500),
+            end: true,
+          }
+        : jsonResponse(READS.search.body),
+    );
+    const cut = await settle(() =>
+      gappy.read.run(gappy.service, gappy.service.startBudget(), createMockContext()),
+    );
+    expect(cut.ok).toBe(true);
+    const [first = 0, second = 0] = gappy.routeStarts();
+    expect(gappy.routeStarts()).toHaveLength(2);
+    expect(second - first).toBeGreaterThanOrEqual(11_000);
+    expect(second - first).toBeLessThan(13_000);
+  });
+
+  it.each(TIMED)(
+    '%s: a body that sends nothing for 10 s from its headers is cut and retried',
+    async (route) => {
+      const { service, routeStarts, read } = serviceFor(route, (request) =>
+        request === 0 ? { chunks: [] } : jsonResponse(READS[route].body),
+      );
+      const settled = await settle(() =>
+        read.run(service, service.startBudget(), createMockContext()),
+      );
+      expect(settled.ok, settled.ok ? '' : String(settled.error)).toBe(true);
+      const [first = 0, second = 0] = routeStarts();
+      expect(routeStarts()).toHaveLength(2);
+      expect(second - first).toBeGreaterThanOrEqual(10_000);
+      expect(second - first).toBeLessThan(12_000);
+    },
+  );
+
+  it.each(TIMED)(
+    '%s: a body that stops for 10 s mid-transfer is cut and retried',
+    async (route) => {
+      const bytes = bodyBytes(READS[route].body);
+      const { service, routeStarts, read } = serviceFor(route, (request) =>
+        request === 0
+          ? { chunks: [{ atMs: 1_000, bytes: bytes.subarray(0, bytes.byteLength >> 1) }] }
+          : jsonResponse(READS[route].body),
+      );
+      const settled = await settle(() =>
+        read.run(service, service.startBudget(), createMockContext()),
+      );
+      expect(settled.ok, settled.ok ? '' : String(settled.error)).toBe(true);
+      const [first = 0, second = 0] = routeStarts();
+      expect(routeStarts()).toHaveLength(2);
+      expect(second - first).toBeGreaterThanOrEqual(11_000);
+      expect(second - first).toBeLessThan(13_000);
+    },
+  );
+
+  it.each(TIMED)(
+    '%s: an error status whose body sends nothing for 10 s is cut and retried',
+    async (route) => {
+      const { service, routeStarts, read } = serviceFor(route, (request) =>
+        request === 0 ? { chunks: [], status: 503 } : jsonResponse(READS[route].body),
+      );
+      const settled = await settle(() =>
+        read.run(service, service.startBudget(), createMockContext()),
+      );
+      expect(settled.ok, settled.ok ? '' : String(settled.error)).toBe(true);
+      const [first = 0, second = 0] = routeStarts();
+      expect(routeStarts()).toHaveLength(2);
+      expect(second - first).toBeGreaterThanOrEqual(10_000);
+      expect(second - first).toBeLessThan(12_000);
+    },
+  );
+
+  it('record: a body that pauses 15 s mid-transfer is never cut', async () => {
+    const bytes = bodyBytes(filesRecordBody);
+    const { service, routeStarts, read } = serviceFor('record', () => ({
+      chunks: [
+        { atMs: 1_000, bytes: bytes.subarray(0, 10) },
+        { atMs: 16_000, bytes: bytes.subarray(10) },
+      ],
+      end: true,
+    }));
+    const settled = await settle(() =>
+      read.run(service, service.startBudget(), createMockContext()),
+    );
+    expect(settled.ok).toBe(true);
+    expect(routeStarts()).toHaveLength(1);
+  });
+
+  it('names the 10 s stall when every attempt stalls before the deadline', async () => {
+    const { service, routeStarts } = serviceFor('search', () => ({ chunks: [] }));
+    const failure = failureOf(
+      await settle(() => service.search({ size: 1 }, service.startBudget(), createMockContext())),
+    );
+    expect(routeStarts()).toHaveLength(3);
+    expect(failure.code).toBe(JsonRpcErrorCode.Timeout);
+    expect(failure.data).toMatchObject({ timeoutMs: 10_000, retryAttempts: 3 });
+    expect(failure.data).not.toHaveProperty('reason');
+    expect(failure.message).toBe(
+      'CERN Open Data stopped sending its answer for 10 s. (failed after 3 attempts)',
+    );
+  });
+
+  it('keeps retry_deadline_exceeded when the deadline lands on a body that has sent nothing', async () => {
+    const tooLarge = vi.fn(() => new Error('unexpected'));
+    const { service, routeStarts } = serviceFor('search', () => ({ chunks: [] }));
+    const budget: Budget = { deadlineAt: Date.now() + 25_000 };
+    const failure = failureOf(
+      await settle(() => service.search({ size: 1 }, budget, createMockContext(), tooLarge)),
+    );
+    expect(routeStarts()).toHaveLength(3);
+    expect(failure.code).toBe(JsonRpcErrorCode.Timeout);
+    expect(failure.data).toMatchObject({ reason: 'retry_deadline_exceeded' });
+    expect(failure.message).toBe(DEADLINE_MESSAGE);
+    expect(tooLarge).not.toHaveBeenCalled();
+  });
+
+  it.each<TimedRoute>(['search', 'doc', 'index'])(
+    '%s: headers that never arrive are still cut at 30 s, retried, and worded for a retry at the deadline',
+    async (route) => {
+      const { service, routeStarts, read } = serviceFor(route, () => 'hang');
+      const failure = failureOf(
+        await settle(() => read.run(service, service.startBudget(), createMockContext())),
+      );
+      const [first = 0, second = 0] = routeStarts();
+      expect(routeStarts()).toHaveLength(2);
+      expect(second - first).toBeGreaterThanOrEqual(30_000);
+      expect(failure.data).toMatchObject({ reason: 'retry_deadline_exceeded' });
+      expect(failure.message).toBe(DEADLINE_MESSAGE);
+    },
+  );
+
+  describe('a search body still arriving at the deadline', () => {
+    it('fails retry_deadline_exceeded after one request when the caller asks for no size report', async () => {
+      const { service, routeStarts } = serviceFor('search', () => arriving(49_000, 40_000_000));
+      const failure = failureOf(
+        await settle(() =>
+          service.search({ size: 1000, page: 3 }, service.startBudget(), createMockContext()),
+        ),
+      );
+      expect(routeStarts()).toHaveLength(1);
+      expect(failure.data).toMatchObject({ reason: 'retry_deadline_exceeded' });
+      expect(failure.message).toBe(DEADLINE_MESSAGE);
+    });
+
+    it('reports the declared and received bytes to the caller, after one request', async () => {
+      const report = new McpError(JsonRpcErrorCode.Timeout, 'too large', { reason: 'x' });
+      const tooLarge = vi.fn(() => report);
+      const { service, routeStarts } = serviceFor('search', () => arriving(49_000, 40_000_000));
+      const failure = failureOf(
+        await settle(() =>
+          service.search(
+            { size: 1000, page: 3 },
+            service.startBudget(),
+            createMockContext(),
+            tooLarge,
+          ),
+        ),
+      );
+      expect(failure).toBe(report);
+      expect(routeStarts()).toHaveLength(1);
+      expect(tooLarge).toHaveBeenCalledTimes(1);
+      expect(tooLarge).toHaveBeenCalledWith(
+        expect.objectContaining({
+          cut: 'deadline',
+          declaredBytes: 40_000_000,
+          receivedBytes: 49_000,
+          ceilingBytes: 64 * MiB,
+        }),
+      );
+      const [response] = tooLarge.mock.calls[0] as unknown as [{ error: McpError }];
+      expect(response.error.data).toMatchObject({ reason: 'retry_deadline_exceeded' });
+    });
+
+    it('leaves declaredBytes out when the portal declared no length', async () => {
+      const tooLarge = vi.fn(() => new McpError(JsonRpcErrorCode.Timeout, 'too large'));
+      const { service } = serviceFor('search', () => arriving(49_000));
+      await settle(() =>
+        service.search({ size: 10 }, service.startBudget(), createMockContext(), tooLarge),
+      );
+      expect(tooLarge).toHaveBeenCalledTimes(1);
+      const [response] = tooLarge.mock.calls[0] as unknown as [Record<string, unknown>];
+      expect(response).toMatchObject({ cut: 'deadline', receivedBytes: 49_000 });
+      expect(response).not.toHaveProperty('declaredBytes');
+    });
+
+    it('passes a lookup the number of ids its search carried', async () => {
+      const tooLarge = vi.fn(() => new McpError(JsonRpcErrorCode.Timeout, 'too large'));
+      const { service, routeStarts } = serviceFor('search', () => arriving(49_000, 9_079_286));
+      const slugs = ['a-line', 'b-line', 'c-line', 'd-line'].map((value) => ({
+        input: value,
+        kind: 'doc_slug' as const,
+        value,
+      }));
+      await settle(() =>
+        service.lookup(slugs, service.startBudget(), createMockContext(), tooLarge),
+      );
+      expect(routeStarts()).toHaveLength(1);
+      expect(tooLarge).toHaveBeenCalledWith(
+        expect.objectContaining({
+          cut: 'deadline',
+          declaredBytes: 9_079_286,
+          receivedBytes: 49_000,
+        }),
+        4,
+      );
+    });
+
+    it('rethrows a caller cancellation untouched, never as a size report', async () => {
+      const controller = new AbortController();
+      const tooLarge = vi.fn(() => new Error('unexpected'));
+      const { service, routeStarts } = serviceFor('search', () => arriving(49_000, 40_000_000));
+      const pending = service
+        .search(
+          { size: 1000 },
+          service.startBudget(),
+          createMockContext({ signal: controller.signal }),
+          tooLarge,
+        )
+        .then(
+          () => ({ ok: true as const }),
+          (error: unknown) => ({ ok: false as const, error }),
+        );
+      await vi.advanceTimersByTimeAsync(10_500);
+      controller.abort(new Error('caller left'));
+      await vi.advanceTimersByTimeAsync(0);
+      const settled = await pending;
+      expect(!settled.ok && settled.error).toMatchObject({ message: 'caller left' });
+      expect(tooLarge).not.toHaveBeenCalled();
+      expect(routeStarts()).toHaveLength(1);
+    });
+  });
+
+  describe('a search body over the 64 MiB ceiling', () => {
+    it('reports a declared length over the ceiling without reading the body', async () => {
+      const tooLarge = vi.fn(() => new McpError(JsonRpcErrorCode.Timeout, 'too large'));
+      const { service, http, ctx } = makeService([
+        searchRoute(() => new Response('{}', { headers: { 'content-length': String(128 * MiB) } })),
+      ]);
+      const settled = await settle(() =>
+        service.search({ size: 1000 }, service.startBudget(), ctx, tooLarge),
+      );
+      expect(settled.ok).toBe(false);
+      expect(http.calls).toHaveLength(1);
+      expect(tooLarge).toHaveBeenCalledWith(
+        expect.objectContaining({
+          cut: 'ceiling',
+          declaredBytes: 128 * MiB,
+          receivedBytes: 0,
+          ceilingBytes: 64 * MiB,
+        }),
+      );
+      const [response] = tooLarge.mock.calls[0] as unknown as [{ error: McpError }];
+      expect(response.error.data).toMatchObject({
+        reason: 'upstream_unreadable',
+        limitBytes: 64 * MiB,
+      });
+    });
+
+    it('reports a counted overrun with no declared length', async () => {
+      const tooLarge = vi.fn(() => new McpError(JsonRpcErrorCode.Timeout, 'too large'));
+      const { service, http, ctx } = makeService([searchRoute(() => oversizedResponse(64 * MiB))]);
+      await settle(() => service.search({ size: 10 }, service.startBudget(), ctx, tooLarge));
+      expect(http.calls).toHaveLength(1);
+      const [response] = tooLarge.mock.calls[0] as unknown as [Record<string, unknown>];
+      expect(response).toMatchObject({ cut: 'ceiling', receivedBytes: 64 * MiB + 1 });
+      expect(response).not.toHaveProperty('declaredBytes');
+    });
+
+    it('keeps upstream_unreadable for a 400 body over the ceiling', async () => {
+      const tooLarge = vi.fn(() => new Error('unexpected'));
+      const { service, ctx } = makeService([searchRoute(() => oversizedResponse(64 * MiB, 400))]);
+      const failure = failureOf(
+        await settle(() => service.search({ size: 1 }, service.startBudget(), ctx, tooLarge)),
+      );
+      expect(failure.data).toMatchObject({ reason: 'upstream_unreadable', retryable: false });
+      expect(tooLarge).not.toHaveBeenCalled();
+    });
   });
 });
 

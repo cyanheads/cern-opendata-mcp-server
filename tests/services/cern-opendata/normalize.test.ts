@@ -48,8 +48,12 @@ import {
   licensedDatasetHit,
   nanoaodRecordBody,
   newsHit,
+  PORTAL_CREATED,
+  PORTAL_UPDATED,
+  prefixedDatasetHit,
   softwareHit,
   sparseHit,
+  stampedHit,
   umbrellaRecordBody,
   validatedListHit,
 } from '../../fixtures/cern-opendata-upstream.js';
@@ -1524,5 +1528,75 @@ describe('twinOf', () => {
 
   it('finds nothing in an empty collection', () => {
     expect(twinOf(byRecid('1002'), [])).toBeUndefined();
+  });
+});
+
+describe('created and updated timestamps', () => {
+  const mappers = [
+    ['toSearchHit', (raw: RawHit) => toSearchHit(raw)],
+    ['toRecord', (raw: RawHit) => toRecord(raw, [String(raw.id)])],
+  ] as const;
+  const kinds = [
+    ['a numeric-recid dataset', collisionDatasetHit],
+    ['a prefixed-recid dataset', prefixedDatasetHit],
+    ['software', softwareHit],
+    ['a documentation page', docHit],
+    ['a news page', newsHit],
+  ] as const;
+
+  describe.each(mappers)('%s', (_name, map) => {
+    it.each(kinds)('relays both from %s exactly as sent', (_kind, raw) => {
+      const mapped = map(stampedHit(raw));
+      expect(mapped).toMatchObject({ created: PORTAL_CREATED, updated: PORTAL_UPDATED });
+    });
+
+    it.each([
+      ['no fraction', '2024-12-03T10:00:00+00:00'],
+      ['a Z zone', '2024-12-03T10:00:00.5Z'],
+      ['a date only', '2024-12-03'],
+    ])('never reformats a value with %s', (_shape, value) => {
+      expect(
+        map(stampedHit(collisionDatasetHit, { created: value, updated: value })),
+      ).toMatchObject({
+        created: value,
+        updated: value,
+      });
+    });
+
+    it.each(kinds)(
+      'omits both for %s that carries none, never deriving them from date_published or date_created',
+      (_kind, raw) => {
+        const mapped = map(raw);
+        expect(mapped).not.toHaveProperty('created');
+        expect(mapped).not.toHaveProperty('updated');
+      },
+    );
+
+    it.each([
+      ['null', null],
+      ['blank', '  '],
+      ['a number', 1_730_748_699],
+      ['an object', { date: PORTAL_CREATED }],
+    ])('omits a %s value as unknown', (_shape, value) => {
+      const mapped = map(stampedHit(collisionDatasetHit, { created: value, updated: value }));
+      expect(mapped).not.toHaveProperty('created');
+      expect(mapped).not.toHaveProperty('updated');
+    });
+
+    it('relays the one present without inventing the other', () => {
+      const createdOnly = map(stampedHit(collisionDatasetHit, { created: PORTAL_CREATED }));
+      expect(createdOnly).toMatchObject({ created: PORTAL_CREATED });
+      expect(createdOnly).not.toHaveProperty('updated');
+      const updatedOnly = map(stampedHit(collisionDatasetHit, { updated: PORTAL_UPDATED }));
+      expect(updatedOnly).toMatchObject({ updated: PORTAL_UPDATED });
+      expect(updatedOnly).not.toHaveProperty('created');
+    });
+  });
+
+  it('relays them from a record GET body through toRecord', () => {
+    expect(toRecord(filesRecordBody, ['6004'])).toMatchObject({
+      created: '2020-01-01T00:00:00+00:00',
+      updated: '2026-01-01T00:00:00+00:00',
+    });
   });
 });

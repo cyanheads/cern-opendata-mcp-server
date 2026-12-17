@@ -44,6 +44,7 @@ import type {
   RawHit,
   RawSearchResponse,
   RecordHead,
+  ResponseTooLarge,
   RunList,
   SearchOutcome,
   SearchPage,
@@ -59,10 +60,17 @@ const CALL_BUDGET_MS = 50_000;
 /** Longest a request may wait in the pacer queue before shedding. */
 const MAX_QUEUE_WAIT_MS = 20_000;
 /**
- * Longest one HTTP attempt (headers and body) may take on every route but the
- * record GET, leaving room for a retry after a slow first byte.
+ * Longest one attempt may wait for response headers on every route but the
+ * record GET, leaving room for a retry after a slow first byte. Once headers
+ * arrive, the body runs to the call's deadline.
  */
-const ATTEMPT_TIMEOUT_MS = 30_000;
+const HEADERS_TIMEOUT_MS = 30_000;
+/**
+ * Longest a body on those routes may go without a byte before the attempt is
+ * cut and retried as a stall. Portal pages arrive in chunks at most about a
+ * second apart, even at a few hundred KB/s.
+ */
+const BODY_STALL_MS = 10_000;
 /** `retry-after` default for a 429 that omits it (the portal's window is a minute). */
 const DEFAULT_RETRY_AFTER_S = 60;
 /** The portal's rate-limit window: 60 requests per client IP per minute. */
@@ -72,47 +80,33 @@ const VALIDATED_RUNS_COLLECTION = 'CMS-Validated-Runs';
 const SERVICE_LABEL = 'CERN Open Data';
 
 /**
- * The upstream routes, each with its own byte ceiling, accepted statuses and
- * attempt cap. Only search reads a 400 as a result; a search 404 is accepted
- * so it can be reported as an unreadable portal answer, not as a missing
- * record. A record GET attempt has no cap of its own and runs to the call's
- * deadline: a retry restarts a download of the same size, so cutting a slow
- * transfer turns a late success into a certain failure (Decision 45).
+ * The upstream routes, each with its own byte ceiling and accepted statuses.
+ * Only search reads a 400 as a result; a search 404 is accepted so it can be
+ * reported as an unreadable portal answer, not as a missing record. Every
+ * route but the record GET cuts an attempt whose headers take 30 s or whose
+ * body stalls for 10 s; a body that keeps arriving runs to the call's
+ * deadline, since a retry restarts a download of the same size and cutting a
+ * slow transfer turns a late success into a certain failure (Decision 45). A
+ * record GET attempt is cut only at the deadline.
  */
 type Route = 'search' | 'record' | 'index' | 'doc' | 'file';
 
+const TIMED = { headersTimeoutMs: HEADERS_TIMEOUT_MS, stallMs: BODY_STALL_MS } as const;
+
 const ROUTES: Record<
   Route,
-  { accept: ReadonlySet<number>; attemptTimeoutMs?: number; limitBytes: number }
+  { accept: ReadonlySet<number>; headersTimeoutMs?: number; limitBytes: number; stallMs?: number }
 > = {
-  search: {
-    accept: new Set([200, 400, 404, 429]),
-    limitBytes: 64 * MiB,
-    attemptTimeoutMs: ATTEMPT_TIMEOUT_MS,
-  },
+  search: { accept: new Set([200, 400, 404, 429]), limitBytes: 64 * MiB, ...TIMED },
   record: { accept: new Set([200, 404, 429]), limitBytes: 32 * MiB },
-  index: {
-    accept: new Set([200, 404, 429]),
-    limitBytes: 8 * MiB,
-    attemptTimeoutMs: ATTEMPT_TIMEOUT_MS,
-  },
-  doc: {
-    accept: new Set([200, 404, 429]),
-    limitBytes: 2 * MiB,
-    attemptTimeoutMs: ATTEMPT_TIMEOUT_MS,
-  },
-  file: {
-    accept: new Set([200, 404, 429]),
-    limitBytes: 2 * MiB,
-    attemptTimeoutMs: ATTEMPT_TIMEOUT_MS,
-  },
+  index: { accept: new Set([200, 404, 429]), limitBytes: 8 * MiB, ...TIMED },
+  doc: { accept: new Set([200, 404, 429]), limitBytes: 2 * MiB, ...TIMED },
+  file: { accept: new Set([200, 404, 429]), limitBytes: 2 * MiB, ...TIMED },
 };
 
 /** What one boundary request yields: a parsed body, a 400 rejection, or a 404. */
 type Fetched<T> =
-  | { status: 200; body: T }
-  | { status: 400; rejection: SearchRejection }
-  | { status: 404 };
+  { status: 200; body: T } | { status: 400; rejection: SearchRejection } | { status: 404 };
 
 interface RequestSpec<T> {
   /** Called with the status of every response, attempt by attempt. */
@@ -123,7 +117,32 @@ interface RequestSpec<T> {
   /** The recid a record GET reads, named in its deadline message. */
   recid?: string;
   route: Route;
+  /**
+   * Builds the error for a 200 body too large for the call (see
+   * {@link ResponseTooLarge}); without it, that body fails as the deadline
+   * expiry or the ceiling refusal it ended on.
+   */
+  tooLarge?: (response: ResponseTooLarge) => Error;
   url: string;
+}
+
+/** A body one attempt is reading: the length the portal declared, if any, and what arrived. */
+interface BodyRead {
+  declaredBytes?: number;
+  /** Set when the call's signal (its deadline or the caller's cancellation) cut the read. */
+  interrupted?: true;
+  receivedBytes: number;
+}
+
+/** The body-stall bound of one attempt: `cut` aborts the request once `ms` pass without a byte. */
+interface Stall {
+  cut: () => void;
+  ms: number;
+}
+
+/** The latest attempt's 200 body, which `#request` reads once retries end. */
+interface Reading {
+  body: BodyRead | undefined;
 }
 
 /** Abortable sleep; resolves after `ms` or rejects with the signal's reason. */
@@ -441,6 +460,38 @@ function deadlineMessage(recid: string | undefined): string {
     : `${SERVICE_LABEL} did not finish sending record ${recid} within ${budget}; call again in a minute, or browse its files at ${recordUrl(recid)}.`;
 }
 
+/**
+ * The first sentence of a `response_too_large` message: how `what` (`page 3
+ * at limit 1000`, `the records for 4 identifiers`) failed to arrive, with the
+ * bytes the portal declared and the bytes received. A length the portal did
+ * not declare is said to be unknown.
+ */
+export function tooLargeSentence(response: ResponseTooLarge, what: string): string {
+  const { ceilingBytes, cut, declaredBytes, receivedBytes } = response;
+  const ceiling = `the ${ceilingBytes / MiB} MiB this server reads for one search`;
+  if (cut === 'deadline') {
+    const arrived =
+      declaredBytes === undefined
+        ? `${receivedBytes} bytes had arrived, of a length it did not declare`
+        : `${receivedBytes} of its ${declaredBytes} bytes had arrived`;
+    return `${SERVICE_LABEL} was still sending ${what} when this call's ${CALL_BUDGET_MS / 1000} s budget ran out: ${arrived}.`;
+  }
+  return declaredBytes !== undefined && declaredBytes > ceilingBytes
+    ? `${SERVICE_LABEL} declared ${declaredBytes} bytes for ${what}, more than ${ceiling}, so none of it was read.`
+    : `${SERVICE_LABEL} sent more than ${ceiling} for ${what}; reading stopped at ${receivedBytes} bytes.`;
+}
+
+/**
+ * The share of a too-large response that fits one call: the part that
+ * arrived before the deadline, or the ceiling's part of the declared length;
+ * a quarter when the portal declared no length.
+ */
+export function fittingShare(response: ResponseTooLarge): number {
+  const { ceilingBytes, cut, declaredBytes, receivedBytes } = response;
+  if (declaredBytes === undefined) return 1 / 4;
+  return (cut === 'deadline' ? receivedBytes : ceilingBytes) / declaredBytes;
+}
+
 function upstreamUnreadable(
   message: string,
   data: Record<string, unknown> = {},
@@ -453,15 +504,26 @@ function upstreamUnreadable(
   );
 }
 
-/** Read a body as UTF-8 text, cancelling the stream once it passes `limitBytes`. */
-async function readBounded(response: Response, limitBytes: number): Promise<string> {
+/**
+ * Read a body as UTF-8 text, counting its declared and received bytes into
+ * `progress` and cancelling the stream once it passes `limitBytes`. With
+ * `stall`, a wait of `stall.ms` for the next chunk calls `stall.cut`, which
+ * aborts the request and so fails the pending read.
+ */
+async function readBounded(
+  response: Response,
+  limitBytes: number,
+  progress: BodyRead,
+  stall?: Stall,
+): Promise<string> {
   const tooLarge = () =>
     upstreamUnreadable(
       `${SERVICE_LABEL} sent a response larger than this endpoint's ${limitBytes / MiB} MiB ceiling.`,
       { retryable: false, limitBytes },
     );
-  const declared = Number(response.headers.get('content-length'));
-  if (Number.isFinite(declared) && declared > limitBytes) {
+  const length = response.headers.get('content-length');
+  if (length !== null && /^\d+$/.test(length)) progress.declaredBytes = Number(length);
+  if ((progress.declaredBytes ?? 0) > limitBytes) {
     await response.body?.cancel().catch(() => undefined);
     throw tooLarge();
   }
@@ -469,19 +531,45 @@ async function readBounded(response: Response, limitBytes: number): Promise<stri
   const reader = response.body.getReader();
   const decoder = new TextDecoder('utf-8');
   const parts: string[] = [];
-  let received = 0;
   for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    received += value.byteLength;
-    if (received > limitBytes) {
+    const timer = stall && setTimeout(stall.cut, stall.ms);
+    const chunk = await reader.read().finally(() => clearTimeout(timer));
+    if (chunk.done) break;
+    progress.receivedBytes += chunk.value.byteLength;
+    if (progress.receivedBytes > limitBytes) {
       await reader.cancel().catch(() => undefined);
       throw tooLarge();
     }
-    parts.push(decoder.decode(value, { stream: true }));
+    parts.push(decoder.decode(chunk.value, { stream: true }));
   }
   parts.push(decoder.decode());
   return parts.join('');
+}
+
+/**
+ * The size report for a request that ended on `error` with `body` as its last
+ * 200 body: past `ceilingBytes` (declared or counted), or cut by the call's
+ * deadline after some of it arrived. Anything else is not a size failure.
+ */
+function tooLargeReport(
+  error: McpError,
+  body: BodyRead | undefined,
+  ceilingBytes: number,
+): ResponseTooLarge | undefined {
+  if (!body) return;
+  const { declaredBytes, receivedBytes } = body;
+  const sizes = {
+    ceilingBytes,
+    ...(declaredBytes === undefined ? {} : { declaredBytes }),
+    receivedBytes,
+    error,
+  };
+  if ((declaredBytes ?? 0) > ceilingBytes || receivedBytes > ceilingBytes) {
+    return { cut: 'ceiling', ...sizes };
+  }
+  const deadline = error.data?.reason === 'retry_deadline_exceeded';
+  if (deadline && body.interrupted && receivedBytes > 0) return { cut: 'deadline', ...sizes };
+  return;
 }
 
 /** The 400 body as a rejection; a non-JSON body becomes the message itself. */
@@ -684,9 +772,16 @@ export class CernOpenDataService {
    * carrying the portal's 400 (`The syntax of the search query is invalid.`,
    * `Maximum number of 10000 results have been reached.`, …), or
    * `{ kind: 'server_error' }` carrying the error retries ended on when every
-   * attempt answered 500. Every other failure throws.
+   * attempt answered 500. Every other failure throws. A caller that can ask
+   * for less passes `tooLarge`, and a page still arriving at the call's
+   * deadline or past the 64 MiB ceiling fails with the error it builds.
    */
-  async search(params: SearchParams, budget: Budget, ctx: Context): Promise<SearchOutcome> {
+  async search(
+    params: SearchParams,
+    budget: Budget,
+    ctx: Context,
+    tooLarge?: (response: ResponseTooLarge) => Error,
+  ): Promise<SearchOutcome> {
     const statuses: number[] = [];
     let fetched: Fetched<RawSearchResponse>;
     try {
@@ -697,6 +792,7 @@ export class CernOpenDataService {
           operation: 'CernOpenData.search',
           parse: parseSearchEnvelope,
           onStatus: (status) => statuses.push(status),
+          ...(tooLarge ? { tooLarge } : {}),
         },
         budget,
         ctx,
@@ -727,9 +823,15 @@ export class CernOpenDataService {
    * A search the server built itself, from validated input only: a 400 means
    * the server built it wrong, so it is raised as `InternalError`, and a 500
    * on every attempt is thrown as the `ServiceUnavailable` retries ended on.
+   * `tooLarge` is passed through to {@link search}.
    */
-  async searchBuilt(params: SearchParams, budget: Budget, ctx: Context): Promise<SearchPage> {
-    const outcome = await this.search(params, budget, ctx);
+  async searchBuilt(
+    params: SearchParams,
+    budget: Budget,
+    ctx: Context,
+    tooLarge?: (response: ResponseTooLarge) => Error,
+  ): Promise<SearchPage> {
+    const outcome = await this.search(params, budget, ctx, tooLarge);
     if (outcome.kind === 'server_error') throw outcome.error;
     if (outcome.kind === 'rejected') {
       throw internalError(
@@ -752,12 +854,14 @@ export class CernOpenDataService {
    * uncached id is recognized. A failed retry fails the call (Decision 23).
    * Only a lookup whose searches all succeeded stores its hits, and only the
    * hits that resolved an input; misses are searched again every time
-   * (Decision 52).
+   * (Decision 52). `tooLarge` builds the error for a search answer too large
+   * for the call (see {@link search}), told how many ids that search carried.
    */
   async lookup(
     ids: readonly ClassifiedId[],
     budget: Budget,
     ctx: Context,
+    tooLarge?: (response: ResponseTooLarge, ids: number) => Error,
   ): Promise<{ matches: LookupMatch[]; missing: ClassifiedId[] }> {
     const recognized = ids.filter((id) => id.kind !== 'unrecognized');
     const cached = new Map<string, RawHit>();
@@ -768,7 +872,7 @@ export class CernOpenDataService {
       if (hit) cached.set(key, hit);
     }
     const uncached = recognized.filter((id) => !cached.has(lookupKey(id)));
-    const hits = await this.#lookupHits(uncached, budget, ctx);
+    const hits = await this.#lookupHits(uncached, budget, ctx, tooLarge);
     const cachedHits = [...cached.values()];
     const cachedDoiMatch = (id: ClassifiedId) =>
       id.kind === 'doi' ? cachedHits.find((hit) => hitMatches(hit, id)) : undefined;
@@ -795,7 +899,9 @@ export class CernOpenDataService {
       ...missedDois.map((id) => ({ ...id, value: id.value.toUpperCase() })),
       ...[...aliasTargets].map((value): ClassifiedId => ({ input: value, kind: 'recid', value })),
     ];
-    if (fallbackIds.length > 0) hits.push(...(await this.#lookupHits(fallbackIds, budget, ctx)));
+    if (fallbackIds.length > 0) {
+      hits.push(...(await this.#lookupHits(fallbackIds, budget, ctx, tooLarge)));
+    }
 
     const matches = new Map<string, LookupMatch>();
     const missing: ClassifiedId[] = [];
@@ -829,10 +935,20 @@ export class CernOpenDataService {
     return { matches: [...matches.values()], missing };
   }
 
-  async #lookupHits(ids: readonly ClassifiedId[], budget: Budget, ctx: Context): Promise<RawHit[]> {
+  async #lookupHits(
+    ids: readonly ClassifiedId[],
+    budget: Budget,
+    ctx: Context,
+    tooLarge: ((response: ResponseTooLarge, ids: number) => Error) | undefined,
+  ): Promise<RawHit[]> {
     const q = lookupQuery(ids);
     if (q === undefined) return [];
-    const page = await this.searchBuilt({ q, size: 100, sort: 'bestmatch' }, budget, ctx);
+    const page = await this.searchBuilt(
+      { q, size: 100, sort: 'bestmatch' },
+      budget,
+      ctx,
+      tooLarge && ((response) => tooLarge(response, ids.length)),
+    );
     return page.hits;
   }
 
@@ -1031,7 +1147,10 @@ export class CernOpenDataService {
    * The HTTP boundary: retry outside, pacer inside, one deadline across every
    * attempt. A pacer or header-gate shed (`pacer_shed`) is re-thrown as the
    * declared `rate_limited` with its `retryAfter`; a deadline expiry stays
-   * `Timeout` with `retry_deadline_exceeded`, reworded for the caller.
+   * `Timeout` with `retry_deadline_exceeded`, reworded for the caller. With
+   * `spec.tooLarge`, a 200 body past the route's ceiling, or one the deadline
+   * cut after some of it arrived, fails with the error that builds instead,
+   * unless the caller cancelled.
    */
   async #request<T>(spec: RequestSpec<T>, budget: Budget, ctx: Context): Promise<Fetched<T>> {
     const remainingMs = budget.deadlineAt - this.#now();
@@ -1041,13 +1160,16 @@ export class CernOpenDataService {
         { reason: 'call_budget_exhausted', budgetMs: CALL_BUDGET_MS },
       );
     }
+    const reading: Reading = { body: undefined };
     try {
       return await withRetry(
-        (attempt) =>
-          this.#pacer.run((signal) => this.#attempt(spec, budget, signal, ctx), {
+        (attempt) => {
+          reading.body = undefined;
+          return this.#pacer.run((signal) => this.#attempt(spec, budget, signal, ctx, reading), {
             signal: attempt.signal,
             maxWaitMs: Math.min(MAX_QUEUE_WAIT_MS, attempt.remainingMs),
-          }),
+          });
+        },
         {
           maxRetries: 2,
           baseDelayMs: 1_000,
@@ -1067,6 +1189,10 @@ export class CernOpenDataService {
           { cause: error },
         );
       }
+      if (spec.tooLarge && !ctx.signal?.aborted && error instanceof McpError) {
+        const report = tooLargeReport(error, reading.body, ROUTES[spec.route].limitBytes);
+        if (report) throw spec.tooLarge(report);
+      }
       if (error instanceof McpError && error.data?.reason === 'retry_deadline_exceeded') {
         throw timeout(deadlineMessage(spec.recid), error.data, { cause: error });
       }
@@ -1075,50 +1201,81 @@ export class CernOpenDataService {
   }
 
   /**
-   * One attempt: header gate, fetch under the route's flat attempt timer
-   * (none for the record GET), status dispatch, bounded read. The timer is
-   * never clamped to the time left: `signal` alone carries the call's
-   * deadline, so its expiry always reads as `retry_deadline_exceeded`.
+   * One attempt: header gate, fetch, status dispatch, bounded read. On every
+   * route but the record GET, headers that take 30 s cut the attempt, and so
+   * does a body that then goes 10 s without a byte; a body that keeps arriving
+   * runs to the call's deadline. Neither cut is clamped to the time left:
+   * `signal` alone carries the call's deadline, so its expiry always reads as
+   * `retry_deadline_exceeded`. The attempt's 200 body is tracked in `reading`.
    */
   async #attempt<T>(
     spec: RequestSpec<T>,
     budget: Budget,
     signal: AbortSignal,
     ctx: Context,
+    reading: Reading,
   ): Promise<Fetched<T>> {
     await this.#headerGate(budget, signal);
-    const { attemptTimeoutMs } = ROUTES[spec.route];
+    const { headersTimeoutMs, stallMs } = ROUTES[spec.route];
+    // A cut aborts the request with the Timeout it fails as, so that error is what the read rejects with.
     const perAttempt = new AbortController();
-    const timer =
-      attemptTimeoutMs === undefined
+    const headersTimer =
+      headersTimeoutMs === undefined
         ? undefined
-        : setTimeout(() => perAttempt.abort(), attemptTimeoutMs);
+        : setTimeout(
+            () =>
+              perAttempt.abort(
+                timeout(`${SERVICE_LABEL} did not answer within ${headersTimeoutMs / 1000} s.`, {
+                  timeoutMs: headersTimeoutMs,
+                }),
+              ),
+            headersTimeoutMs,
+          );
+    const stall =
+      stallMs === undefined
+        ? undefined
+        : {
+            ms: stallMs,
+            cut: () =>
+              perAttempt.abort(
+                timeout(`${SERVICE_LABEL} stopped sending its answer for ${stallMs / 1000} s.`, {
+                  timeoutMs: stallMs,
+                }),
+              ),
+          };
     try {
       const response = await this.#fetch(spec.url, {
         signal: AbortSignal.any([signal, perAttempt.signal]),
         headers: { accept: 'application/json', 'user-agent': this.#userAgent },
         redirect: 'manual',
       });
+      clearTimeout(headersTimer);
       this.#updateGate(response.headers);
-      return await this.#dispatch(spec, response, ctx);
+      return await this.#dispatch(spec, response, ctx, reading, stall);
     } catch (error) {
-      if (signal.aborted || error instanceof McpError) throw error;
-      if (attemptTimeoutMs !== undefined && perAttempt.signal.aborted) {
-        throw timeout(`${SERVICE_LABEL} did not answer within ${attemptTimeoutMs / 1000} s.`, {
-          timeoutMs: attemptTimeoutMs,
-        });
+      if (signal.aborted) {
+        if (reading.body) reading.body.interrupted = true;
+        throw error;
       }
+      if (error instanceof McpError) throw error;
+      if (perAttempt.signal.aborted) throw perAttempt.signal.reason;
       throw serviceUnavailable(
         `Could not reach ${SERVICE_LABEL}: ${error instanceof Error ? error.message : String(error)}`,
         {},
         { cause: error },
       );
     } finally {
-      clearTimeout(timer);
+      clearTimeout(headersTimer);
     }
   }
 
-  async #dispatch<T>(spec: RequestSpec<T>, response: Response, ctx: Context): Promise<Fetched<T>> {
+  async #dispatch<T>(
+    spec: RequestSpec<T>,
+    response: Response,
+    ctx: Context,
+    reading: Reading,
+    stall: Stall | undefined,
+  ): Promise<Fetched<T>> {
     const { accept, limitBytes } = ROUTES[spec.route];
     const { status } = response;
     spec.onStatus?.(status);
@@ -1129,7 +1286,11 @@ export class CernOpenDataService {
         { status, retryable: false },
       );
     }
-    if (!accept.has(status)) throw await unexpectedStatus(response);
+    if (!accept.has(status)) {
+      // The error's body excerpt is read under the same stall bound as a page.
+      const timer = stall && setTimeout(stall.cut, stall.ms);
+      throw await unexpectedStatus(response).finally(() => clearTimeout(timer));
+    }
     if (status === 429) {
       await response.body?.cancel().catch(() => undefined);
       const retryAfter = parseRetryAfterSeconds(response.headers.get('retry-after'));
@@ -1142,7 +1303,9 @@ export class CernOpenDataService {
       await response.body?.cancel().catch(() => undefined);
       return { status: 404 };
     }
-    const text = await readBounded(response, limitBytes);
+    const progress: BodyRead = { receivedBytes: 0 };
+    if (status === 200) reading.body = progress;
+    const text = await readBounded(response, limitBytes, progress, stall);
     if (status === 400) return { status: 400, rejection: toRejection(text) };
 
     let json: unknown;

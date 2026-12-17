@@ -137,3 +137,98 @@ export function errorOf(result: ContractResult): {
   if (!error) throw new Error('A failed result carries no structuredContent.error.');
   return error;
 }
+
+/** One body chunk a {@link trickleFetch} response delivers, `atMs` after its request. */
+export interface TimedChunk {
+  atMs: number;
+  bytes: Uint8Array;
+}
+
+/**
+ * How one request of a {@link trickleFetch} is answered: a ready response, no
+ * headers at all (`'hang'`), or headers and a trickled body.
+ */
+export type TricklePlan =
+  | Response
+  | 'hang'
+  | { chunks: readonly TimedChunk[]; declared?: number; end?: boolean; status?: number };
+
+/**
+ * A fetch fake for fake timers. `plan` answers each request by its 0-based
+ * index and URL: a ready `Response`; `'hang'`, headers that never arrive; or
+ * headers at once (`content-length` set to `declared` when given) and a body
+ * fed chunk by chunk on the timer clock, closed after the last chunk when
+ * `end` is set. Aborting the request signal rejects a hanging request and
+ * errors a body, as a real transfer does. `startedAt` holds each request's
+ * clock time.
+ */
+export function trickleFetch(plan: (request: number, url: string) => TricklePlan) {
+  const startedAt: number[] = [];
+  const fetch = vi.fn((url: unknown, init?: RequestInit) => {
+    startedAt.push(Date.now());
+    const answer = plan(startedAt.length - 1, String(url));
+    if (answer instanceof Response) return Promise.resolve(answer);
+    if (answer === 'hang') {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true });
+      });
+    }
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const { atMs, bytes } of answer.chunks) {
+          timers.push(setTimeout(() => controller.enqueue(bytes), atMs));
+        }
+        if (answer.end) {
+          timers.push(setTimeout(() => controller.close(), answer.chunks.at(-1)?.atMs ?? 0));
+        }
+        init?.signal?.addEventListener(
+          'abort',
+          () => {
+            for (const timer of timers) clearTimeout(timer);
+            controller.error(init.signal?.reason);
+          },
+          { once: true },
+        );
+      },
+    });
+    const headers = new Headers();
+    if (answer.declared !== undefined) headers.set('content-length', String(answer.declared));
+    return Promise.resolve(new Response(body, { status: answer.status ?? 200, headers }));
+  });
+  return { fetch: fetch as unknown as typeof globalThis.fetch, mock: fetch, startedAt };
+}
+
+/** `bytes` cut into `count` chunks, the first `firstMs` after the request and then one every `everyMs`. */
+export function chunked(
+  bytes: Uint8Array,
+  count: number,
+  firstMs: number,
+  everyMs: number,
+): TimedChunk[] {
+  const size = Math.ceil(bytes.byteLength / count);
+  return Array.from({ length: count }, (_, i) => ({
+    atMs: firstMs + i * everyMs,
+    bytes: bytes.subarray(i * size, (i + 1) * size),
+  }));
+}
+
+/** A body's UTF-8 bytes: `JSON.stringify(value)`, or filler `a`s when given a byte count. */
+export function bodyBytes(value: unknown): Uint8Array {
+  return typeof value === 'number'
+    ? new Uint8Array(value).fill(97)
+    : new TextEncoder().encode(JSON.stringify(value));
+}
+
+/**
+ * `received` filler bytes in 49 chunks a second apart from 1 s, never ending:
+ * the call's 50 s deadline lands 1 s after the last, inside the 10 s stall bound.
+ */
+export const arriving = (received: number, declared?: number): TricklePlan => ({
+  chunks: chunked(bodyBytes(received), 49, 1_000, 1_000),
+  ...(declared === undefined ? {} : { declared }),
+});
+
+/** The message a request gives when the call's budget runs out before its answer starts. */
+export const DEADLINE_MESSAGE =
+  "CERN Open Data did not answer within this call's 50 s budget; call again in a minute.";
