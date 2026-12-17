@@ -1,6 +1,6 @@
 # cern-opendata-mcp-server - Directory Structure
 
-Generated on: 2026-12-03 12:22:47
+Generated on: 2026-12-17 18:23:28
 
 ```text
 cern-opendata-mcp-server/
@@ -209,6 +209,7 @@ cern-opendata-mcp-server/
 │   │   └── definitions.smoke.test.ts
 │   └── tools/
 │       ├── catalog-prose.test.ts
+│       ├── enrichment.test.ts
 │       ├── get-analysis-env.tool.test.ts
 │       ├── get-records.tool.test.ts
 │       ├── get-validated-runs.tool.test.ts
@@ -241,6 +242,7 @@ cern-opendata-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

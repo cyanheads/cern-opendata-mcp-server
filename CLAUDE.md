@@ -2,9 +2,9 @@
 
 **Server:** cern-opendata-mcp-server
 **Version:** 0.5.0
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.26`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.4.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -27,7 +27,7 @@ Seven read-only tools and one declared record resource over the CERN Open Data P
 
 `cern_opendata_list_reference` serves static tables from `vocabulary.ts` and makes no upstream call.
 
-`CernOpenDataService` (`src/services/cern-opendata/cern-opendata-service.ts`) owns every upstream request: one pacer (50 requests a minute, 4 concurrent, a cooldown after a 429), a header gate on `x-ratelimit-remaining`, `withRetry` (2 retries) inside a 50 s budget per tool call from `startBudget()`, a per-route accept-list with byte ceilings and a 30 s attempt cap (none on the record GET, which runs to the call's deadline), and 15-minute caches: the hits `lookup()` resolved (an LRU charged by bytes, capped at 8 MiB, shared by `cern_opendata_get_records` and the record resource), compact file manifests (an LRU of 8), file indexes read on their own and their record heads (LRUs of 16), and the validated-run collection. `docs/design.md` § Services is the full contract.
+`CernOpenDataService` (`src/services/cern-opendata/cern-opendata-service.ts`) owns every upstream request: one pacer (50 requests a minute, 4 concurrent, a cooldown after a 429), a header gate on `x-ratelimit-remaining`, `withRetry` (2 retries) inside a 50 s budget per tool call from `startBudget()`, a per-route accept-list with byte ceilings and a 30 s cap on response headers and a 10 s cap on a body that stops arriving (a body that keeps arriving runs to the call's deadline, and the record GET has neither cap), and 15-minute caches: the hits `lookup()` resolved (an LRU charged by bytes, capped at 8 MiB, shared by `cern_opendata_get_records` and the record resource), compact file manifests (an LRU of 8), file indexes read on their own and their record heads (LRUs of 16), and the validated-run collection. `docs/design.md` § Services is the full contract.
 
 Conventions every definition follows:
 

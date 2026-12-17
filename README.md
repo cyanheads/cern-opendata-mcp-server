@@ -7,7 +7,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.5.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/cern-opendata-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.4.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/cern-opendata-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/cern-opendata-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.0.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.5.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/cern-opendata-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/cern-opendata-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/cern-opendata-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.0.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -61,7 +61,8 @@ Tool-only clients get the same data from `cern_opendata_get_records`.
 
 - Optional `query` (an OpenSearch `query_string`, up to 500 characters) plus OR-list filters `type`, `experiment`, `category` (physics category, `Higgs Physics::Standard Model`), `keywords`, `collision_energy`, `collision_type`, `file_type`, `availability`, `collection`, and the LHCb `magnet_polarity`, `stripping_stream` and `stripping_version`, each an array of values; `year_from`/`year_to` and `min_events`/`max_events` bound the data-taking year and event count
 - `sort` (`bestmatch`, `mostrecent` for newest `date_published` first, `title`, `title_desc`), `limit` up to 1,000 (default 10) and `page` from 1, counting pages of the limit applied. `page × limit` past 10,000 fails as `page_window_exceeded`
-- Compact `hits` with recids, plus thirteen live `facets` that each ignore their own filter (`type` and `category` with up to 10 secondary values each, and `subtypes_other_count` or `subcategories_other_count` when the portal cuts that list); `applied_filters` echoes what ran, and values outside the verified vocabulary appear under `unrecognized_values`
+- Compact `hits` with recids and the portal's `created` and `updated` timestamps as sent (`created` is when the current portal database stored the record, an ingest date for records released before November 2024), plus thirteen live `facets` that each ignore their own filter (`type` and `category` with up to 10 secondary values each, and `subtypes_other_count` or `subcategories_other_count` when the portal cuts that list); `applied_filters` echoes what ran, and values outside the verified vocabulary appear under `unrecognized_values`
+- A page's size follows the records it holds. A page that cannot arrive within the 50-second call, or passes the 64 MiB the server reads for one search, fails as `response_too_large` with a `suggested_limit` and `suggested_page` that start at the same match
 
 ---
 
@@ -69,7 +70,8 @@ Tool-only clients get the same data from `cern_opendata_get_records`.
 
 - Mix up to 1,000 distinct recids, DOIs, CMS dataset paths or documentation slugs in `ids` (100 in strict mode). The first 20 are looked up. Pass `deferred` back as `ids` to continue. CMS paths accept either spelling of `/Primary/Era/TIER`. CERN record URLs and experiment-prefixed aliases resolve to the canonical recid.
 - Search hits and record distributions include `number_entries` when the deposit states it. Jet-training samples can report entries independently of collision events.
-- Each record carries a `license` with its `basis` (`record`, `cern_terms_default`, `not_stated`) and, when it has a DOI, a ready `citation`
+- Each record carries a `license` with its `basis` (`record`, `cern_terms_default`, `not_stated`) and, when it has a DOI, a ready `citation`, plus the portal's `created` and `updated` timestamps as sent
+- Records too large to arrive within the 50-second call, or past 64 MiB, fail as `response_too_large` with `suggested_ids`, a smaller number of identifiers per call
 - Documentation and news bodies come in slices of up to 30,000 characters: `body_offset` with that one id reads on from the `body_next_offset` the last slice returned
 - Simulated datasets can include ordered `methodology_steps` and a `cross_section` with the portal’s values and units. Set `include_scripts: true` to retrieve inline production scripts as text. When scripts are omitted, the record gives their count and the call to retrieve them.
 - Records also return what they state of a `variables` dictionary (name, type, unit, description), a physics `category`, pile-up (`pileup_html`, with the pile-up datasets under `links`), `keywords`, and the LHCb `magnet_polarity` and `stripping` stream and version
@@ -96,7 +98,7 @@ Tool-only clients get the same data from `cern_opendata_get_records`.
 ### `cern_opendata_get_validated_runs` <sub>tool</sub>
 
 - Exactly one of `recid` (a CMS collision dataset or a validated-run list) or `run_period` (`Run2012B`; `2012B` also matches); `variant` `full` or `muons_only`; `run_min`/`run_max`; `limit` up to 2,000 (default 200)
-- With neither bound supplied, a dataset `recid` uses its first and last listed runs as `run_bounds`. A period selects a certification list that may span several periods. Use a dataset recid or specify run bounds to narrow the rows. The summary covers the whole selected list. When several lists match, `matched_lists` names them and no runs are read.
+- With neither bound supplied, a dataset `recid` uses its first and last listed runs as `run_bounds`; one bound alone leaves the other side open, and a notice names the bounds that keep to the dataset. A period selects a certification list that may span several periods. Use a dataset recid or specify run bounds to narrow the rows. The summary covers the whole selected list, and `selection` counts the runs and luminosity sections inside `run_bounds`. When several lists match, `matched_lists` names them and no runs are read.
 - Each run carries `lumi_sections` and `lumi_ranges`; `list.https_url` downloads the whole list file. CMS only: other records fail as `no_validated_runs`
 
 ---
@@ -104,7 +106,7 @@ Tool-only clients get the same data from `cern_opendata_get_records`.
 ### `cern_opendata_search_trigger_paths` <sub>tool</sub>
 
 - `path` matches the path in the record title before counting or paging. Supply an exact name (`HLT_IsoMu24`, `AlCa_EcalPi0`) or a prefix with one trailing `*` (`HLT_IsoMu*`). HLT matching is case-insensitive. A name without `HLT_` also matches non-HLT paths in the supplied case. A `_v<n>` version suffix is dropped. Optional inputs are `year`, `limit` up to 625 (default 10), and `page`.
-- Each per-year record is parsed into the primary `datasets` its title names, `first_seen`, `last_seen`, per-version run ranges with their `l1_seed`, and HLT menu record links; `parsed: false` marks a record to read from its `abstract_html`
+- Each per-year record is parsed into the primary `datasets` its title names, `first_seen`, `last_seen`, per-version run ranges with their `l1_seed`, and HLT menu record links; `parsed: false` marks a record to read from its `abstract_html`. Records whose title names no dataset (every 2015–2016 record, and some calibration, monitoring and output-module paths from earlier years) draw a notice with the `cern_opendata_search_records` call that finds the collision datasets listing the path.
 - CMS open data from 2011–2016 only
 
 ---
@@ -153,7 +155,8 @@ This server is an independent project and is not affiliated with or endorsed by 
 
 ## Known limitations
 
-- **60 requests a minute per client IP.** The portal publishes this limit; the server paces itself to 50 a minute, and a call that cannot start within its deadline fails as `rate_limited` with `retryAfter`. A hosted deployment shares one budget across every user behind its egress IP. `cern_opendata_get_analysis_env` and `cern_opendata_get_validated_runs` cost 2–4 requests each.
+- **60 requests a minute per client IP.** The portal publishes this limit; the server paces itself to 50 a minute, and a call that cannot start within its deadline fails as `rate_limited` with `retryAfter`. A hosted deployment shares one budget across every user behind its egress IP. `cern_opendata_get_analysis_env` costs 2–4 requests and `cern_opendata_get_validated_runs` 1–4, since it reads its list file on every call.
+- **Page size follows the records matched.** A hit runs from about 2 KB to 98 KB, so a 1,000-hit page can weigh 44–83 MB, past the 64 MiB the server reads for one search at the top of that range, and not arrive within the 50-second call, and a lookup of large documentation pages is the same. The call then fails as `response_too_large` with a smaller page or identifier count to try.
 - **10,000-result window.** Search and trigger-path paging reach only the first 10,000 matches; narrow deeper result sets with filters.
 - **Facet lists are partial.** Terms facets return the first 10 values alphabetically (`file_type` up to 100), with the rest counted in `other_count`, and each `type` and `category` bucket its first 10 secondary values, with the rest counted in `subtypes_other_count` or `subcategories_other_count` (an unfiltered search hides `Supplementaries::Trigger` this way). These are summed counts of values, not record counts; `cern_opendata_list_reference` lists every value, and a `Primary::Secondary` filter's `totalCount` counts its records.
 - **Tape-resident files.** Files with availability `on demand` must be requested on the record's portal page before download; staging them is a write and out of scope. A record whose availability is `ondemand` lists none of its files through the API, so `cern_opendata_list_files` reports only the count and size its metadata states.
