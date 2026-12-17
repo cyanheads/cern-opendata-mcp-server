@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.5.1](changelog/0.5.x/0.5.1.md) — 2026-12-17
+
+Large search pages and record lookups read to the call deadline and fail as response_too_large with a smaller request; hits and records carry created and updated; get_validated_runs adds run totals and a one-bound notice; trigger-path pages point unnamed paths to a dataset search
+
 ## [0.5.0](changelog/0.5.x/0.5.0.md) — 2026-12-03 · ⚠️ Breaking
 
 Resolve CERN record aliases and match trigger path titles
