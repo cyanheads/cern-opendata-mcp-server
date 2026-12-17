@@ -174,7 +174,7 @@ const TriggerSchema = z
       .array(z.string().describe('One primary dataset name.'))
       .optional()
       .describe(
-        'All title datasets in order (e.g. ["DoubleMu", "DoubleMuParked"]); absent when none named.',
+        'All title datasets in order (e.g. ["DoubleMu", "DoubleMuParked"]); absent when none named, as in all 2015-2016 titles.',
       ),
     year: z.string().optional().describe('Data-taking year the record covers.'),
     first_seen: RunSeenSchema.optional().describe('First run the path was seen online.'),
@@ -232,6 +232,41 @@ function toTrigger(hit: RawHit): TriggerOut {
     parsed: parsed.parsed,
     abstract_html: str(meta.abstract?.description),
   });
+}
+
+/** A path record whose title names no primary dataset. */
+type UnnamedTrigger = TriggerOut & { path: string };
+
+const isUnnamed = (trigger: TriggerOut): trigger is UnnamedTrigger =>
+  trigger.path !== undefined && trigger.datasets === undefined;
+
+/** A `year` the dataset search can take as `year_from` and `year_to`. */
+const FOUR_DIGIT_YEAR = /^\d{4}$/;
+
+/**
+ * The notice fragment for the path records on a page whose titles name no
+ * dataset (every 2015-2016 record, and calibration, monitoring and
+ * output-module paths of earlier years): their count, then a
+ * cern_opendata_search_records call for the first of them, since CMS collision
+ * dataset records list their trigger paths in `methodology`. The call is
+ * bounded to the record's year only when that year is four digits.
+ */
+function datasetSearchFragment(first: UnnamedTrigger, count: number, pageSize: number): string {
+  const lead =
+    count === 1
+      ? `1 of ${pageSize} records on this page names no dataset in its title.`
+      : `${count} of ${pageSize} records on this page name no dataset in their titles.`;
+  const path = noticeValue(first.path);
+  const year =
+    first.year !== undefined && FOUR_DIGIT_YEAR.test(first.year)
+      ? noticeValue(first.year)
+      : undefined;
+  const subject = year === undefined ? path : `${path}, ${year}`;
+  const filters =
+    year === undefined
+      ? 'type Dataset::Collision and experiment CMS'
+      : `type Dataset::Collision, experiment CMS, year_from ${year} and year_to ${year}`;
+  return `${lead} For record ${noticeValue(first.recid)} (${subject}), call cern_opendata_search_records with query ${path}, ${filters} to find the collision datasets whose methodology lists it.`;
 }
 
 function renderSeen(label: string, seen: RunSeenOut | undefined): string {
@@ -432,6 +467,10 @@ export const searchTriggerPaths = tool('cern_opendata_search_trigger_paths', {
           ? `Path versions are listed per record as V<n>; ${input.path} names every version of ${path}.`
           : `Path versions are listed per record as V<n>; ${input.path} is version ${version} of ${path}.`,
       );
+    }
+    const unnamed = triggers.filter(isUnnamed);
+    if (unnamed[0]) {
+      fragments.push(datasetSearchFragment(unnamed[0], unnamed.length, triggers.length));
     }
     if (page.total === 0) {
       const inYear = yearSet ? ` in ${input.year}` : '';

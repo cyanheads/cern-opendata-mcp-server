@@ -32,6 +32,7 @@ import {
   HTML_ERROR_PAGE,
   hit,
   ISOMU24_2011_ABSTRACT,
+  ISOMU24_2016_ABSTRACT,
   isoMu24Hit2011,
   isoMu24Hit2012,
   isoMu24Hit2016,
@@ -85,10 +86,16 @@ const anchored = (path: string) =>
     ? `title:${TITLE}${path} OR title.tokens:hlt_${path.toLowerCase()}`
     : `title:"High-Level Trigger path information ${path}" OR title:${TITLE}${path}\\ \\(* OR title.tokens:hlt_${path.toLowerCase()}`;
 
-/** `count` trigger path hits, recids from 7000. */
+/**
+ * `count` trigger path hits, recids from 7000, each titled with a dataset so a
+ * paging notice carries no dataset-search fragment.
+ */
 const triggerHits = (count: number) =>
   Array.from({ length: count }, (_, i) =>
-    triggerHit(String(7000 + i), `HLT_Mu${i}`, ISOMU24_2011_ABSTRACT, { year: '2012' }),
+    triggerHit(String(7000 + i), `HLT_Mu${i}`, ISOMU24_2011_ABSTRACT, {
+      dataset: 'SingleMu',
+      year: '2012',
+    }),
   );
 
 afterEach(() => {
@@ -166,6 +173,9 @@ describe('cern_opendata_search_trigger_paths registration', () => {
     const item = typeof datasets === 'object' ? datasets.items : undefined;
     expect(item && typeof item === 'object' && !Array.isArray(item) ? item.description : '').toBe(
       'One primary dataset name.',
+    );
+    expect(typeof datasets === 'object' ? datasets.description : '').toBe(
+      'All title datasets in order (e.g. ["DoubleMu", "DoubleMuParked"]); absent when none named, as in all 2015-2016 titles.',
     );
     expect(searchTriggerPaths.enrichment?.effectiveQuery?.description).toBe(
       'The query sent after removing a version suffix. HLT_ names use a lowercased title.tokens clause. Unprefixed names also use case-sensitive title clauses for the name as given.',
@@ -915,7 +925,7 @@ describe('cern_opendata_search_trigger_paths enrichment and notices', () => {
     expect(result.notice).toContain('query nope OR HLT_nope to search other record types');
   });
 
-  it('under-cap page: fewer records than the cap, not truncated, no notice, totals match', async () => {
+  it('under-cap page: fewer records than the cap, not truncated, no paging notice, totals match', async () => {
     serve(searchBody([isoMu24Hit2011, isoMu24Hit2012, isoMu24Hit2016], { total: 3 }));
     const result = success(await run({ path: 'HLT_IsoMu24', limit: 10 }));
     expect(result).toMatchObject({
@@ -926,6 +936,16 @@ describe('cern_opendata_search_trigger_paths enrichment and notices', () => {
       effectiveQuery: 'title.tokens:hlt_isomu24',
       has_more: false,
     });
+    // Record 29551 (2016) names no dataset; its dataset-search fragment is the whole notice.
+    expect(result.notice).toBe(
+      '1 of 3 records on this page names no dataset in its title. For record 29551 (HLT_IsoMu24, 2016), call cern_opendata_search_records with query HLT_IsoMu24, type Dataset::Collision, experiment CMS, year_from 2016 and year_to 2016 to find the collision datasets whose methodology lists it.',
+    );
+  });
+
+  it('under-cap page whose records all name a dataset: no notice', async () => {
+    serve(searchBody([isoMu24Hit2011, isoMu24Hit2012], { total: 2 }));
+    const result = success(await run({ path: 'HLT_IsoMu24', limit: 10 }));
+    expect(result).toMatchObject({ truncated: false, shown: 2, totalCount: 2 });
     expect(result).not.toHaveProperty('notice');
   });
 
@@ -1118,6 +1138,184 @@ describe('cern_opendata_search_trigger_paths enrichment and notices', () => {
     serve(emptySearchBody);
     const result = success(await run({ path: 'HLT_IsoMu24_v3' }));
     expect(result.notice).not.toMatch(/[\r\n]/);
+  });
+});
+
+describe('cern_opendata_search_trigger_paths points path records that name no dataset to a dataset search', () => {
+  /** The fragment's call for record 29551, the 2016 HLT_IsoMu24 record. */
+  const ISOMU24_2016_CALL =
+    'For record 29551 (HLT_IsoMu24, 2016), call cern_opendata_search_records with query HLT_IsoMu24, type Dataset::Collision, experiment CMS, year_from 2016 and year_to 2016 to find the collision datasets whose methodology lists it.';
+  const ONE_OF = (n: number) =>
+    `1 of ${n} records on this page names no dataset in its title. ${ISOMU24_2016_CALL}`;
+  const DZ = 'HLT_Mu17_TrkIsoVVL_Mu8_TrkIsoVVL_DZ';
+  const dz2016 = triggerHit('29675', DZ, ISOMU24_2011_ABSTRACT, { year: '2016' });
+  const dz2015 = triggerHit('23435', DZ, ISOMU24_2011_ABSTRACT, { year: '2015' });
+  const dzCall = (recid: string, year: string) =>
+    `For record ${recid} (${DZ}, ${year}), call cern_opendata_search_records with query ${DZ}, type Dataset::Collision, experiment CMS, year_from ${year} and year_to ${year} to find the collision datasets whose methodology lists it.`;
+  /** The per-year trigger-information record: its title holds no path. */
+  const yearRecord = hit('30300', {
+    recid: '30300',
+    title: 'High-Level Trigger information for 2016 CMS open data',
+    type: { primary: 'Supplementaries', secondary: ['Trigger'] },
+    date_created: ['2016'],
+  });
+
+  it('names record 29551 on the HLT_IsoMu24 page, the same on both surfaces, triggers as mapped', async () => {
+    serve(searchBody([isoMu24Hit2011, isoMu24Hit2012, isoMu24Hit2016], { total: 3 }));
+    const result = await run({ path: 'HLT_IsoMu24' });
+    const data = success(result);
+    expect(data.notice).toBe(ONE_OF(3));
+    expect(textOf(result, 1).split('\n')).toContain(`> ${ONE_OF(3)}`);
+    expect(data.triggers[2]).toEqual({
+      recid: '29551',
+      portal_url: 'https://opendata.cern.ch/record/29551',
+      path: 'HLT_IsoMu24',
+      year: '2016',
+      first_seen: {
+        run: 273158,
+        menu: '/cdaq/physics/Run2016/25ns15e33/v4.2.1/HLT/V2',
+        menu_recid: '30301',
+      },
+      last_seen: {
+        run: 284044,
+        menu: '/cdaq/physics/Run2016/25ns15e33/v4.2.1/HLT/V9',
+        menu_recid: '30302',
+      },
+      versions: [
+        { version: 1, run_first: 273158, run_last: 274443 },
+        { version: 2, run_first: 274445, run_last: 284044 },
+      ],
+      trigger_list_recid: '30300',
+      parsed: true,
+      abstract_html: ISOMU24_2016_ABSTRACT,
+    });
+  });
+
+  it.each([
+    [[dz2016, dz2015], dzCall('29675', '2016')],
+    [[dz2015, dz2016], dzCall('23435', '2015')],
+  ])(
+    'two such records read in the plural and name the first in page order (%#)',
+    async (hits, call) => {
+      serve(searchBody(hits, { total: 2 }));
+      expect(success(await run({ path: DZ })).notice).toBe(
+        `2 of 2 records on this page name no dataset in their titles. ${call}`,
+      );
+    },
+  );
+
+  it('counts only the records that name none on a mixed page, and names the first of them', async () => {
+    serve(searchBody([isoMu24Hit2011, dz2015, isoMu24Hit2012, dz2016], { total: 4 }));
+    expect(success(await run({ path: 'HLT_Mu*' })).notice).toBe(
+      `2 of 4 records on this page name no dataset in their titles. ${dzCall('23435', '2015')}`,
+    );
+  });
+
+  it.each([
+    ['no date_created', undefined],
+    ['a two-digit year', '16'],
+    ['a year and month', '2016-07'],
+    ['a five-digit year', '20160'],
+    ['a year holding a line break', '20\n16'],
+  ])('drops the year parts for a record with %s', async (_label, year) => {
+    const options = year === undefined ? {} : { year };
+    serve(searchBody([triggerHit('8000', 'HLT_Odd', ISOMU24_2011_ABSTRACT, options)]));
+    expect(success(await run({ path: 'HLT_Odd' })).notice).toBe(
+      '1 of 1 records on this page names no dataset in its title. For record 8000 (HLT_Odd), call cern_opendata_search_records with query HLT_Odd, type Dataset::Collision and experiment CMS to find the collision datasets whose methodology lists it.',
+    );
+  });
+
+  it('adds no fragment when every record with a path names one or more datasets', async () => {
+    const plural = triggerHit('6666', 'HLT_Mu17_Mu8', ISOMU24_2011_ABSTRACT, {
+      datasets: ['DoubleMu', 'DoubleMuParked'],
+      year: '2012',
+    });
+    serve(searchBody([isoMu24Hit2011, plural, yearRecord], { total: 3 }));
+    expect(success(await run({ path: 'HLT_Mu*' }))).not.toHaveProperty('notice');
+  });
+
+  it('counts a title whose suffix holds only empty names as naming none', async () => {
+    const blank = triggerHit('6801', 'HLT_Y', ISOMU24_2011_ABSTRACT, {
+      datasets: ['', ''],
+      year: '2012',
+    });
+    serve(searchBody([isoMu24Hit2011, blank], { total: 2 }));
+    expect(success(await run({ path: 'HLT_Mu*' })).notice).toBe(
+      '1 of 2 records on this page names no dataset in its title. For record 6801 (HLT_Y, 2012), call cern_opendata_search_records with query HLT_Y, type Dataset::Collision, experiment CMS, year_from 2012 and year_to 2012 to find the collision datasets whose methodology lists it.',
+    );
+  });
+
+  it('neither counts nor chooses a record with no parsed path', async () => {
+    serve(searchBody([yearRecord, isoMu24Hit2016], { total: 2 }));
+    expect(success(await run({ path: 'HLT_Mu*' })).notice).toBe(ONE_OF(2));
+  });
+
+  it('adds no fragment for a page whose only record without a dataset has no path', async () => {
+    serve(
+      searchBody([
+        hit('8001', { recid: '8001', type: { primary: 'Supplementaries' } }),
+        yearRecord,
+      ]),
+    );
+    expect(success(await run({ path: 'HLT_Mu*' }))).not.toHaveProperty('notice');
+  });
+
+  it('follows the version note and precedes the paging guidance on a truncated page, on both surfaces', async () => {
+    serve(searchBody([isoMu24Hit2011, isoMu24Hit2016], { total: 5, hasNext: true }));
+    const result = await run({ path: 'HLT_IsoMu24_v*', limit: 2 });
+    const data = success(result);
+    const notice = `Path versions are listed per record as V<n>; HLT_IsoMu24_v* names every version of HLT_IsoMu24. ${ONE_OF(2)} Showing 1–2 of 5; call cern_opendata_search_trigger_paths again with page 2, or add year.`;
+    expect(data).toMatchObject({ truncated: true, has_more: true, shown: 2 });
+    expect(data.notice).toBe(notice);
+    expect(textOf(result, 1).split('\n')).toContain(`> ${notice}`);
+  });
+
+  it('follows the clamped-limit note and precedes the next-page guidance', async () => {
+    serve(searchBody([isoMu24Hit2016, ...triggerHits(624)], { total: 695 }));
+    const data = success(await run({ path: 'HLT_Mu*', limit: 10_001 }));
+    expect(data.notice).toBe(
+      `limit 10001 is above this tool's maximum of 625, so 625 was applied, and page numbers count pages of 625. ${ONE_OF(625)} Showing 1–625 of 695; call cern_opendata_search_trigger_paths again with page 2, or add year.`,
+    );
+  });
+
+  it('precedes the last-page guidance at the 10,000-match window', async () => {
+    serve(searchBody([isoMu24Hit2016, ...triggerHits(49)], { total: 35_747 }));
+    const data = success(await run({ path: 'HLT_Mu*', year: 2016, limit: 50, page: 200 }));
+    expect(data).toMatchObject({ truncated: true, has_more: false });
+    expect(data.notice).toBe(
+      `${ONE_OF(50)} Showing 9951–10000 of 35747; this is the last page within the first 10,000 matches, the deepest the portal pages to. Use a longer path prefix to reach the rest.`,
+    );
+  });
+
+  it('neutralizes the recid and path it names, and keeps them as received in triggers', async () => {
+    const rlo = String.fromCodePoint(0x202e);
+    const hostilePath = `HLT_Evil [x](http://e.example) | <b>${rlo}`;
+    const hostile = hit('8100', {
+      recid: '8100 [r](http://e.example)',
+      title: `High-Level Trigger path information ${hostilePath}`,
+      date_created: ['2016'],
+    });
+    serve(searchBody([hostile]));
+    const data = success(await run({ path: 'HLT_Evil' }));
+    const shown = 'HLT_Evil \\[x\\](http://e.example) \\| &lt;b&gt;';
+    expect(data.notice).toBe(
+      `1 of 1 records on this page names no dataset in its title. For record 8100 \\[r\\](http://e.example) (${shown}, 2016), call cern_opendata_search_records with query ${shown}, type Dataset::Collision, experiment CMS, year_from 2016 and year_to 2016 to find the collision datasets whose methodology lists it.`,
+    );
+    expect(data.triggers[0]).toMatchObject({
+      recid: '8100 [r](http://e.example)',
+      path: hostilePath,
+    });
+  });
+
+  it('cuts a path past 200 characters in the notice, keeping it whole in triggers', async () => {
+    const long = `HLT_${'A'.repeat(300)}`;
+    serve(searchBody([triggerHit('8200', long, ISOMU24_2011_ABSTRACT, { year: '2016' })]));
+    const data = success(await run({ path: 'HLT_A*' }));
+    const cut = `HLT_${'A'.repeat(196)}…`;
+    expect(data.notice).toBe(
+      `1 of 1 records on this page names no dataset in its title. For record 8200 (${cut}, 2016), call cern_opendata_search_records with query ${cut}, type Dataset::Collision, experiment CMS, year_from 2016 and year_to 2016 to find the collision datasets whose methodology lists it.`,
+    );
+    expect(data.triggers[0]?.path).toBe(long);
   });
 });
 
