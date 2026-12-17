@@ -2,8 +2,9 @@
  * @fileoverview Tests for cern_opendata_get_validated_runs: selector and
  * variant input handling (blank-as-unset), the twin rule by file-key stem
  * (14208 full and 14209 muons-only), selection by list recid, dataset recid and
- * run period, `matched_lists` for an ambiguous period, run filtering and the
- * limit cut, every declared error on the wire, required enrichment on the
+ * run period, `matched_lists` for an ambiguous period, run filtering, the
+ * `selection` totals inside `run_bounds`, the notice for a dataset recid with
+ * one bound, the limit cut, every declared error on the wire, required enrichment on the
  * zero-result and under-cap pages, upstream failure classes on each of the
  * three legs, the collection cache, and the text twin of structuredContent.
  * Upstream I/O is a strict fetch fake.
@@ -855,7 +856,125 @@ describe('cern_opendata_get_validated_runs dataset run bounds', () => {
     const result = success(await run({ recid: '6030', run_min: 1005 }));
     expect(result.runs.map((r) => r.run)).toEqual([1005, 1006, 1007, 1008, 1009]);
     expect(result.run_bounds).toEqual({ run_min: 1005, source: 'input' });
-    expect(result).not.toHaveProperty('notice');
+    expect(result.notice).toBe(
+      '3 of 5 runs are outside 1003–1006, the first and last run record 6030 lists. Set run_min to 1005 and run_max to 1006 to keep to the dataset.',
+    );
+  });
+
+  describe('one bound set: runs outside the dataset range', () => {
+    const wholeList = { run_count: 10, lumi_section_count: 145, first_run: 1000, last_run: 1009 };
+
+    it.each([
+      [
+        ['1003', '1006'],
+        { run_max: 1004 },
+        [1000, 1001, 1002, 1003, 1004],
+        '3 of 5 runs are outside 1003–1006, the first and last run record 6030 lists. Set run_min to 1003 and run_max to 1004 to keep to the dataset.',
+      ],
+      [
+        ['1003', '1006'],
+        { run_min: 1001 },
+        [1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009],
+        '5 of 9 runs are outside 1003–1006, the first and last run record 6030 lists. Set run_min to 1003 and run_max to 1006 to keep to the dataset.',
+      ],
+      [
+        ['1003', '1006'],
+        { run_min: 1007 },
+        [1007, 1008, 1009],
+        "3 of 3 runs are outside 1003–1006, the first and last run record 6030 lists. Call cern_opendata_get_validated_runs with recid 6030 and no run bounds for the dataset's runs.",
+      ],
+      [
+        ['1003', '1006'],
+        { run_max: 1002 },
+        [1000, 1001, 1002],
+        "3 of 3 runs are outside 1003–1006, the first and last run record 6030 lists. Call cern_opendata_get_validated_runs with recid 6030 and no run bounds for the dataset's runs.",
+      ],
+      [
+        ['1003', '1008'],
+        { run_min: 1005 },
+        [1005, 1006, 1007, 1008, 1009],
+        '1 of 5 runs is outside 1003–1008, the first and last run record 6030 lists. Set run_min to 1005 and run_max to 1008 to keep to the dataset.',
+      ],
+      [
+        ['1006', 'n/a', '1003'],
+        { run_max: 1009 },
+        [1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009],
+        '6 of 10 runs are outside 1003–1006, the first and last run record 6030 lists. Set run_min to 1003 and run_max to 1006 to keep to the dataset.',
+      ],
+    ])(
+      'with run_numbers %j and %j, counts every run inside run_bounds on both sides',
+      async (runNumbers, bound, expected, notice) => {
+        serve({ files, records: { '6030': listing(runNumbers) } });
+        const response = await run({ recid: '6030', ...bound });
+        const result = success(response);
+        expect(result.runs.map((r) => r.run)).toEqual(expected);
+        expect(result.run_bounds).toEqual({ ...bound, source: 'input' });
+        expect(result.totalCount).toBe(expected.length);
+        expect(result.selection?.run_count).toBe(expected.length);
+        expect(result.summary).toEqual(wholeList);
+        expect(result.notice).toBe(notice);
+        expect(textOf(response, 1).split('\n')).toContain(`> ${notice}`);
+      },
+    );
+
+    it('precedes the paging fragment, and following the paging notice reaches the no-overlap advice', async () => {
+      serve({ files, records: { '6030': listing(['1003', '1006']) } });
+      const first = success(await run({ recid: '6030', run_min: 1005, limit: 2 }));
+      expect(first.notice).toBe(
+        '3 of 5 runs are outside 1003–1006, the first and last run record 6030 lists. Set run_min to 1005 and run_max to 1006 to keep to the dataset. Showing 2 of 5 runs; call cern_opendata_get_validated_runs again with run_min set to 1007, or download the whole list from list.https_url.',
+      );
+      const second = success(await run({ recid: '6030', run_min: 1007, limit: 2 }));
+      expect(second.notice).toBe(
+        "3 of 3 runs are outside 1003–1006, the first and last run record 6030 lists. Call cern_opendata_get_validated_runs with recid 6030 and no run bounds for the dataset's runs. Showing 2 of 3 runs; call cern_opendata_get_validated_runs again with run_min set to 1009, or download the whole list from list.https_url.",
+      );
+      const last = success(await run({ recid: '6030', run_min: 1009, limit: 2 }));
+      expect(last.notice).toBe(
+        "1 of 1 runs is outside 1003–1006, the first and last run record 6030 lists. Call cern_opendata_get_validated_runs with recid 6030 and no run bounds for the dataset's runs.",
+      );
+      expect(last.truncated).toBe(false);
+      expect([...first.runs, ...second.runs, ...last.runs].map((r) => r.run)).toEqual([
+        1005, 1006, 1007, 1008, 1009,
+      ]);
+    });
+
+    it('adds no notice when every run inside run_bounds is inside the dataset range', async () => {
+      serve({ files, records: { '6030': listing(['1003', '1009']) } });
+      const result = success(await run({ recid: '6030', run_min: 1005 }));
+      expect(result.runs.map((r) => r.run)).toEqual([1005, 1006, 1007, 1008, 1009]);
+      expect(result).not.toHaveProperty('notice');
+    });
+
+    it('adds no notice when the caller set both bounds, even past the dataset range', async () => {
+      serve({ files, records: { '6030': listing(['1003', '1006']) } });
+      const result = success(await run({ recid: '6030', run_min: 1001, run_max: 1009 }));
+      expect(result.runs).toHaveLength(9);
+      expect(result).not.toHaveProperty('notice');
+    });
+
+    it('adds no notice for a dataset whose run_numbers hold no run number', async () => {
+      serve({ files, records: { '6030': listing(['n/a', ' ', '10e3']) } });
+      const result = success(await run({ recid: '6030', run_min: 1005 }));
+      expect(result.runs).toHaveLength(5);
+      expect(result.run_bounds).toEqual({ run_min: 1005, source: 'input' });
+      expect(result).not.toHaveProperty('notice');
+    });
+
+    it('keeps only the empty-range fragment when no run falls inside run_bounds', async () => {
+      serve({ files, records: { '6030': listing(['1003', '1006']) } });
+      const result = success(await run({ recid: '6030', run_min: 5000 }));
+      expect(result.runs).toEqual([]);
+      expect(result.notice).toBe(
+        'No run of list 1002 falls at or above 5000; the list covers runs 1000–1009.',
+      );
+    });
+
+    it('leaves a list recid and a period selector with one bound as they were', async () => {
+      serve({ files: { '1002': { '190456': [[1, 2]], '193834': [[3, 4]], '198049': [[5, 6]] } } });
+      expect(success(await run({ recid: '1002', run_min: 193834 }))).not.toHaveProperty('notice');
+      expect(success(await run({ run_period: 'Run2012B', run_min: 193834 })).notice).toBe(
+        'Run period Run2012B selected list 1002, which covers Run2012A, Run2012B, Run2012C, Run2012D. Runs are filtered from 193834 onward. To narrow to a specific period, use a dataset recid from that period or set both run_min and run_max.',
+      );
+    });
   });
 
   it('carries run_max in the paging notice, so following it stays inside the dataset range', async () => {
@@ -932,6 +1051,117 @@ describe('cern_opendata_get_validated_runs dataset run bounds', () => {
     expect(result).not.toHaveProperty('run_bounds');
     expect(result.notice).toMatch(/^2 validated-run lists match record 6103 \(variant full\): /);
     expect(result.notice).not.toContain('Runs are limited');
+  });
+});
+
+describe('cern_opendata_get_validated_runs selection inside run_bounds', () => {
+  // syntheticRuns: run 1000 + i certifies 10 + i luminosity sections.
+  const files = { '1002': syntheticRuns(10) };
+  const wholeList = { run_count: 10, lumi_section_count: 145, first_run: 1000, last_run: 1009 };
+  const listing = (runNumbers: string[]) =>
+    datasetLinkingLists(
+      '6030',
+      { abstract: ['1002'] },
+      { run_period: ['Run2012C'], run_numbers: runNumbers },
+    );
+
+  it('keeps the whole-list summary exact beside a bound (characterization)', async () => {
+    serve({ files });
+    const result = success(await run({ recid: '1002', run_min: 1005 }));
+    expect(result.summary).toEqual(wholeList);
+    expect(result.totalCount).toBe(5);
+  });
+
+  it.each([
+    [
+      'bounds defaulted from a dataset',
+      { recid: '6030' },
+      ['1003', '1004', '1006'],
+      { run_count: 4, lumi_section_count: 58, first_run: 1003, last_run: 1006 },
+    ],
+    [
+      'a dataset with one bound, counting runs outside the dataset too',
+      { recid: '6030', run_min: 1005 },
+      ['1003', '1006'],
+      { run_count: 5, lumi_section_count: 85, first_run: 1005, last_run: 1009 },
+    ],
+    [
+      'a list recid with run_max',
+      { recid: '1002', run_max: 1001 },
+      [],
+      { run_count: 2, lumi_section_count: 21, first_run: 1000, last_run: 1001 },
+    ],
+    [
+      'a list recid with both bounds',
+      { recid: '1002', run_min: 1002, run_max: 1007 },
+      [],
+      { run_count: 6, lumi_section_count: 87, first_run: 1002, last_run: 1007 },
+    ],
+  ])('totals every run inside run_bounds for %s', async (_case, input, runNumbers, selection) => {
+    serve({ files, records: { '6030': listing(runNumbers) } });
+    const result = success(await run(input));
+    expect(result.selection).toEqual(selection);
+    expect(result.selection?.run_count).toBe(result.totalCount);
+    expect(result.summary).toEqual(wholeList);
+  });
+
+  it('is the same at limit 1, 2 and 2000, while runs follow the limit', async () => {
+    serve({ files });
+    const bounds = { recid: '1002', run_min: 1002, run_max: 1007 };
+    const selection = { run_count: 6, lumi_section_count: 87, first_run: 1002, last_run: 1007 };
+    for (const [limit, shown] of [
+      [1, 1],
+      [2, 2],
+      [2000, 6],
+    ] as const) {
+      const result = success(await run({ ...bounds, limit }));
+      expect(result.runs).toHaveLength(shown);
+      expect(result.selection).toEqual(selection);
+      expect(result.totalCount).toBe(6);
+    }
+  });
+
+  it('counts the period-selected list inside bounds', async () => {
+    serve({ files: { '1002': { '190456': [[1, 2]], '193834': [[3, 4]], '198049': [[5, 6]] } } });
+    const result = success(await run({ run_period: '2012b', run_min: 193834 }));
+    expect(result.selection).toEqual({
+      run_count: 2,
+      lumi_section_count: 4,
+      first_run: 193834,
+      last_run: 198049,
+    });
+  });
+
+  it('is zero with no first or last run when no run falls in range, and the notice is unchanged', async () => {
+    serve({ files });
+    const result = success(await run({ recid: '1002', run_min: 1, run_max: 2 }));
+    expect(result.selection).toEqual({ run_count: 0, lumi_section_count: 0 });
+    expect(result.run_bounds).toEqual({ run_min: 1, run_max: 2, source: 'input' });
+    expect(result.notice).toBe('No run of list 1002 falls in 1–2; the list covers runs 1000–1009.');
+  });
+
+  it('is absent exactly when run_bounds is', async () => {
+    serve({
+      files,
+      records: {
+        '6004': collisionDatasetHit,
+        '6103': datasetLinkingLists(
+          '6103',
+          { abstract: ['1000'], note: ['14202'] },
+          { run_numbers: ['1003', '1006'] },
+        ),
+      },
+    });
+    for (const input of [
+      { recid: '1002' },
+      { run_period: '2012b' },
+      { recid: '6004' },
+      { recid: '6103' },
+    ]) {
+      const result = success(await run(input));
+      expect(result).not.toHaveProperty('run_bounds');
+      expect(result).not.toHaveProperty('selection');
+    }
   });
 });
 
@@ -1016,7 +1246,9 @@ describe('cern_opendata_get_validated_runs run period', () => {
     const empty = success(await run({ run_period: 'Run2012B', run_min: 300000 }));
     expect(empty.runs).toEqual([]);
     expect(empty.notice).toContain('Run period Run2012B selected list 1002');
-    expect(empty.notice).toContain('No run of list 1002 falls in');
+    expect(empty.notice).toContain(
+      'No run of list 1002 falls at or above 300000; the list covers runs 190456–198049.',
+    );
   });
 
   it.each([['Run2012B'], ['run2012b'], ['RUN2012B'], ['2012B'], ['2012b'], ['  Run2012B  ']])(
@@ -1302,9 +1534,12 @@ describe('cern_opendata_get_validated_runs runs', () => {
     it.each([
       [
         { run_min: 5000 },
-        'No run of list 1002 falls in 5000–1009; the list covers runs 1000–1009.',
+        'No run of list 1002 falls at or above 5000; the list covers runs 1000–1009.',
       ],
-      [{ run_max: 10 }, 'No run of list 1002 falls in 1000–10; the list covers runs 1000–1009.'],
+      [
+        { run_max: 10 },
+        'No run of list 1002 falls at or below 10; the list covers runs 1000–1009.',
+      ],
       [
         { run_min: 2000, run_max: 3000 },
         'No run of list 1002 falls in 2000–3000; the list covers runs 1000–1009.',
@@ -1592,7 +1827,7 @@ describe('cern_opendata_get_validated_runs enrichment', () => {
       runs: [],
     });
     expect(result.notice).toBe(
-      'No run of list 1002 falls in 999999–190459; the list covers runs 190456–190459.',
+      'No run of list 1002 falls at or above 999999; the list covers runs 190456–190459.',
     );
   });
 
@@ -1948,6 +2183,44 @@ describe('cern_opendata_get_validated_runs format', () => {
       '**Run bounds:** run_min none · run_max 190456 · source input',
     );
     expect(textOf(await run({ recid: '1002' }))).not.toContain('**Run bounds:**');
+  });
+
+  it('renders the selection inside run_bounds on the line after the run bounds, as structuredContent carries it', async () => {
+    const files = { '1002': syntheticRuns(10) };
+    const listing = datasetLinkingLists(
+      '6030',
+      { abstract: ['1002'] },
+      { run_numbers: ['1003', '1004', '1006'] },
+    );
+    serve({ files, records: { '6030': listing } });
+    const response = await run({ recid: '6030', limit: 1 });
+    const lines = textOf(response).split('\n');
+    const at = lines.indexOf('**Run bounds:** run_min 1003 · run_max 1006 · source dataset');
+    expect(at).toBeGreaterThan(0);
+    expect(lines[at - 1]).toBe('**Whole list:** 10 runs, 145 luminosity sections, runs 1000–1009');
+    expect(lines[at + 1]).toBe(
+      '**Inside run bounds:** 4 runs, 58 luminosity sections, runs 1003–1006',
+    );
+    const selection = success(response).selection;
+    expect(lines[at + 1]).toBe(
+      `**Inside run bounds:** ${selection?.run_count} runs, ${selection?.lumi_section_count} luminosity sections, runs ${selection?.first_run}–${selection?.last_run}`,
+    );
+  });
+
+  it('renders an empty selection without a runs clause, and a one-run selection in the singular', async () => {
+    serve({ files: { '1002': { '190456': [[7, 7]], '190459': [[1, 3]] } } });
+    const empty = textOf(await run({ recid: '1002', run_min: 1, run_max: 2 })).split('\n');
+    expect(empty.filter((line) => line.startsWith('**Inside run bounds:**'))).toEqual([
+      '**Inside run bounds:** 0 runs, 0 luminosity sections',
+    ]);
+    expect(textOf(await run({ recid: '1002', run_max: 190456 })).split('\n')).toContain(
+      '**Inside run bounds:** 1 run, 1 luminosity section, runs 190456–190456',
+    );
+  });
+
+  it('renders no selection line without run bounds', async () => {
+    serve();
+    expect(textOf(await run({ recid: '1002' }))).not.toContain('**Inside run bounds:**');
   });
 
   it('renders "No runs in range." when a list was read and the filter left nothing', async () => {
