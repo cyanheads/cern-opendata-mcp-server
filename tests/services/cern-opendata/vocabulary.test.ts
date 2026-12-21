@@ -248,9 +248,9 @@ describe('REFERENCE_TABLES', () => {
 
   it('carries the verified counts', () => {
     expect(tableOf('experiments').entries).toHaveLength(9);
-    expect(tableOf('collision_energies').entries).toHaveLength(15);
+    expect(tableOf('collision_energies').entries).toHaveLength(16);
     expect(tableOf('collision_types').entries).toHaveLength(5);
-    expect(tableOf('file_types').entries).toHaveLength(65);
+    expect(tableOf('file_types').entries).toHaveLength(66);
     expect(tableOf('categories').entries).toHaveLength(39);
     expect(tableOf('lhcb').entries).toHaveLength(25);
   });
@@ -330,6 +330,13 @@ describe('REFERENCE_TABLES', () => {
   it('documents the file-level availability spelling with a space', () => {
     const values = tableOf('availability').entries.map((entry) => entry.value);
     expect(values).toEqual(['online', 'partial', 'ondemand', 'requested', 'on demand']);
+  });
+
+  it('documents period separators beside the identifier and the snapshot', () => {
+    const period = tableOf('identifiers').entries.find((entry) => entry.value === 'run period');
+    for (const text of [period?.meaning, tableOf('run_periods').summary]) {
+      expect(text).toContain('case, whitespace, hyphens and underscores');
+    }
   });
 
   it('states the run-period snapshot date and where the live data is', () => {

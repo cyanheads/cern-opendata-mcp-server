@@ -135,6 +135,7 @@ const COLLISION_ENERGY_MEANINGS: Record<string, string> = {
   '5TeV': 'Centre-of-mass energy 5 TeV; a separate exact value from 5.02TeV.',
   '7TeV': 'Centre-of-mass energy 7 TeV.',
   '8TeV': 'Centre-of-mass energy 8 TeV.',
+  '7 TeV and 8 TeV': 'One filter value for records spanning 7 TeV and 8 TeV data.',
   '12GeV': 'Centre-of-mass energy 12 GeV.',
   '13TeV': 'Centre-of-mass energy 13 TeV.',
   '13.6TeV': 'Centre-of-mass energy 13.6 TeV.',
@@ -154,7 +155,7 @@ const COLLISION_TYPE_MEANINGS: Record<string, string> = {
   Interfill: 'Data recorded between LHC fills, without beam collisions.',
 };
 
-/** All 65 `file_type` values from the live facet, with meanings where established. */
+/** The portal's `file_type` values, with meanings where established. */
 const FILE_TYPE_MEANINGS: Record<string, string> = {
   '.ckpt': 'Model checkpoint file (machine-learning weights).',
   C: 'C/C++ source file, such as a ROOT macro.',
@@ -168,6 +169,7 @@ const FILE_TYPE_MEANINGS: Record<string, string> = {
   MDST: 'LHCb micro-DST: a reduced DST holding selected candidates.',
   NTuple: 'Flat n-tuple of analysis variables, typically ROOT trees.',
   RAWD: FORMAT_LABEL,
+  RNTuple: 'ROOT columnar format for storing and reading event data.',
   SHORT: FORMAT_LABEL,
   XSHORT: FORMAT_LABEL,
   aod: 'CMS AOD (Analysis Object Data) data tier.',
@@ -369,6 +371,9 @@ const CANONICAL_VALUES: Record<VocabularyParam, readonly string[]> = {
   stripping_stream: Object.keys(STRIPPING_STREAM_MEANINGS),
   stripping_version: STRIPPING_VERSIONS,
 };
+
+/** A single search can request every known collision energy together. */
+export const COLLISION_ENERGY_LIMIT = CANONICAL_VALUES.collision_energy.length;
 
 /** Spellings that do not reduce to a canonical value by case and whitespace alone. */
 const ALIASES: Partial<Record<VocabularyParam, Record<string, string>>> = {
@@ -581,7 +586,7 @@ export const REFERENCE_TABLES: readonly ReferenceTable[] = [
       {
         value: 'run period',
         meaning:
-          'Run2012B, or 2012B; see topic run_periods. Taken by cern_opendata_get_validated_runs as run_period.',
+          'cern_opendata_get_validated_runs accepts Run2012B or 2012B as run_period and ignores case, whitespace, hyphens and underscores. See topic run_periods.',
       },
     ],
   },
@@ -682,7 +687,7 @@ export const REFERENCE_TABLES: readonly ReferenceTable[] = [
   {
     topic: 'run_periods',
     summary:
-      'Static snapshot dated 2026-10-01 of the CMS run periods with validated-run lists and the variants each has. cern_opendata_get_validated_runs reads the live CMS-Validated-Runs collection and is the source of truth, so a period added upstream after that date is still found by the live tool. A bare 2012B matches Run2012B. CMS trigger path records cover 2011-2016.',
+      'Static snapshot dated 2026-10-01 of the CMS run periods with validated-run lists and their variants. cern_opendata_get_validated_runs reads the live CMS-Validated-Runs collection, including periods added since this snapshot. Matching ignores case, whitespace, hyphens and underscores. A bare 2012B matches Run2012B. CMS trigger path records cover 2011-2016.',
     entries: RUN_PERIOD_SNAPSHOT.map((snapshot) => ({
       value: snapshot.period,
       meaning: describeRunPeriod(snapshot),

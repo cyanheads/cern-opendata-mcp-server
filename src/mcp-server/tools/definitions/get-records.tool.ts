@@ -430,7 +430,7 @@ export const getRecords = tool('cern_opendata_get_records', {
     {
       reason: 'rate_limited',
       code: JsonRpcErrorCode.RateLimited,
-      when: "The portal's 60-a-minute budget is spent: it answered 429, or the request could not start within the call's deadline. data.retryAfter is set.",
+      when: 'The portal answered 429, a rate limit prevented a timely start, or the wait for a request slot expired. data.retryAfter is set.',
       recovery:
         'Wait the retryAfter seconds given in this error (the portal allows 60 requests a minute per IP), then call cern_opendata_get_records again with the same arguments.',
       retryable: true,

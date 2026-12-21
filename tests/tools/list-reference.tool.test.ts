@@ -102,12 +102,22 @@ describe('cern_opendata_list_reference output', () => {
     );
     expect(counts).toMatchObject({
       experiments: 9,
-      collision_energies: 15,
+      collision_energies: 16,
       collision_types: 5,
-      file_types: 65,
+      file_types: 66,
       categories: 39,
       lhcb: 25,
     });
+  });
+
+  it.each([
+    ['file_types', 'RNTuple', 'ROOT'],
+    ['collision_energies', '7 TeV and 8 TeV', '7 TeV and 8 TeV'],
+  ] as const)('explains the ATLAS %s value on both surfaces', async (topic, value, term) => {
+    const result = await runToolContract(listReference, { topic });
+    const entry = topicsOf(result)[0]?.entries.find((item) => item.value === value);
+    expect(entry?.meaning).toContain(term);
+    expect(textOf(result)).toContain(`| ${value} | ${entry?.meaning} |`);
   });
 
   it('serves the category and LHCb snapshots on both surfaces, dated', async () => {

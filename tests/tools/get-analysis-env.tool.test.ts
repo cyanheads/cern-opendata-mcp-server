@@ -286,6 +286,116 @@ describe('cern_opendata_get_analysis_env input', () => {
 });
 
 describe('cern_opendata_get_analysis_env requests', () => {
+  it.each(['recid:00556', '0', '221 OR *', '/Primary/Era/AOD', '10.1234/abc', 'cms-guide'])(
+    'keeps %j in the output but excludes self and non-recid pointers from the linked query',
+    async (pointer) => {
+      const record = hit('556', {
+        recid: '556',
+        experiment: ['CMS'],
+        system_details: { recid: pointer },
+      });
+      const { http } = serve({ records: { '556': record } });
+      const result = await run({ recid: 'cms-556' });
+      expect(success(result).software.environment_recid).toBe(pointer);
+      expect(textOf(result)).toContain(pointer);
+      expect(requestedUrls(http).map((url) => url.searchParams.get('q'))).toEqual([
+        'recid:cms-556',
+        'recid:556',
+        'use_with.links.recid:556',
+      ]);
+    },
+  );
+
+  it.each([
+    ['3804', '3804', 'ATLAS', '3850', 'GPL-3.0-only', undefined],
+    ['556', '556', 'CMS', '221', 'Apache-2.0', 'https://github.com/cms-sw/cmssw/tree/CMSSW_5_3_X'],
+    [
+      'cms-556',
+      '556',
+      'CMS',
+      '221',
+      'Apache-2.0',
+      'https://github.com/cms-sw/cmssw/tree/CMSSW_5_3_X',
+    ],
+  ] as const)(
+    'finds the named framework for %s without a backlink',
+    async (input, recid, experiment, target, license, repo) => {
+      const record = hit(recid, {
+        recid,
+        experiment: [experiment],
+        system_details: { recid: target },
+      });
+      const framework = hit(target, {
+        recid: target,
+        type: { primary: 'Software', secondary: ['Framework'] },
+        license: { attribution: license },
+        ...(repo ? { source_code_repository: { url: repo } } : {}),
+      });
+      const { http } = serve({ records: { [recid]: record }, linked: linkedHits(framework) });
+      const result = await run({ recid: input });
+      const urls = requestedUrls(http);
+      expect(urls).toHaveLength(input === recid ? 2 : 3);
+      const linked = urls.at(-1)?.searchParams;
+      expect(linked?.get('q')).toBe(`use_with.links.recid:${recid} OR recid:${target}`);
+      expect(linked?.getAll('experiment')).toEqual([experiment]);
+      expect(success(result).example_software).toEqual([
+        {
+          recid: target,
+          secondary: ['Framework'],
+          license_id: license,
+          ...(repo ? { source_code_repository_url: repo } : {}),
+          portal_url: `https://opendata.cern.ch/record/${target}`,
+        },
+      ]);
+      expect(textOf(result)).toContain(
+        `| ${target} | Not available | Framework | ${license} | ${repo ?? 'Not available'}`,
+      );
+    },
+  );
+
+  it.each(['250', '252'])('shows VM %s once when it also matches by period', async (target) => {
+    const pointer = `https://opendata.cern.ch/record/0${target}`;
+    const record = hit('3', {
+      recid: '3',
+      system_details: { recid: pointer },
+      run_period: ['Run2012B'],
+    });
+    const vm = hit(target, {
+      type: { primary: 'Environment', secondary: ['VM'] },
+      run_period: ['Run2012B'],
+    });
+    const { http } = serve({ records: { '3': record }, linked: linkedHits(vm) });
+    const result = await run({ recid: '3' });
+    const linked = requestedUrls(http)[1]?.searchParams;
+    expect(linked?.has('experiment')).toBe(false);
+    expect(linked?.get('q')).toBe(
+      `use_with.links.recid:3 OR (type.primary:Environment AND run_period:("Run2012B")) OR recid:${target}`,
+    );
+    expect(success(result).software.environment_recid).toBe(pointer);
+    expect(success(result).environment_records).toMatchObject([{ recid: target, kind: 'vm' }]);
+    expect(textOf(result)).toContain(`| ${target} | vm | Not available | Run2012B`);
+  });
+
+  it('keeps a prefixed target exact and respects the first experiment even when it excludes the target', async () => {
+    const record = hit('3', {
+      recid: '3',
+      experiment: ['CMS', 'ATLAS'],
+      system_details: { recid: 'ATLAS-03850' },
+    });
+    const { http } = serve({ records: { '3': record } });
+    const result = await run({ recid: '3' });
+    const urls = requestedUrls(http);
+    expect(urls).toHaveLength(2);
+    expect(urls[1]?.searchParams.get('q')).toBe('use_with.links.recid:3 OR recid:atlas-3850');
+    expect(urls[1]?.searchParams.getAll('experiment')).toEqual(['CMS']);
+    expect(success(result)).toMatchObject({
+      software: { environment_recid: 'ATLAS-03850' },
+      environment_records: [],
+      example_software: [],
+    });
+    expect(textOf(result)).toContain('ATLAS-03850');
+  });
+
   it('sends the record search, the linked-records search and one doc GET', async () => {
     const { http } = serve({ docs: DOCS });
     await run({ recid: '9001' });
@@ -298,7 +408,7 @@ describe('cern_opendata_get_analysis_env requests', () => {
     expect(record?.searchParams.get('ondemand')).toBe('true');
     expect(linked?.pathname).toBe('/api/records/');
     expect(linked?.searchParams.get('q')).toBe(
-      'use_with.links.recid:9001 OR (type.primary:Environment AND run_period:("Run2011A" OR "Run2012B"))',
+      'use_with.links.recid:9001 OR (type.primary:Environment AND run_period:("Run2011A" OR "Run2012B")) OR recid:9003',
     );
     expect(linked?.searchParams.get('size')).toBe('50');
     expect(linked?.searchParams.get('skip_files')).toBe('1');
@@ -1147,7 +1257,7 @@ describe('cern_opendata_get_analysis_env notices', () => {
     },
   );
 
-  it('says the linked records exceed the 50 shown, naming the rest query', async () => {
+  it('distinguishes candidate and displayed counts and gives each route on overflow', async () => {
     const many = Array.from({ length: 50 }, (_, i) =>
       hit(`2${i.toString().padStart(3, '0')}`, {
         recid: `2${i.toString().padStart(3, '0')}`,
@@ -1155,24 +1265,47 @@ describe('cern_opendata_get_analysis_env notices', () => {
         type: { primary: 'Environment', secondary: ['Condition'] },
       }),
     );
-    serve({ docs: DOCS, linked: searchBody(many, { total: 83 }) });
-    const result = success(await run({ recid: '9001' }));
-    expect(result.environment_records).toHaveLength(50);
-    expect(result.notice).toBe(
-      '83 records link to this one and only 50 are shown; call cern_opendata_search_records with query use_with.links.recid:9001 for the rest.',
-    );
+    const page = [richDatasetHit, hit('9003', { type: { primary: 'Dataset' } }), ...many.slice(2)];
+    serve({ docs: DOCS, linked: searchBody(page, { total: 83 }) });
+    const result = await run({ recid: '9001' });
+    expect(success(result).environment_records).toHaveLength(48);
+    expect(success(result).example_software).toEqual([]);
+    for (const part of [
+      '83 candidates',
+      'page limit 50',
+      '48 displayed',
+      'cern_opendata_search_records',
+      'use_with.links.recid:9001',
+      'first experiment',
+      'type Environment',
+      'run_period:"PERIOD"',
+      'cern_opendata_get_records',
+      'software.environment_recid',
+    ]) {
+      expect(success(result).notice).toContain(part);
+      expect(textOf(result, 1)).toContain(part);
+    }
   });
 
-  it('does not say so at exactly 50 linked records', async () => {
-    const fifty = Array.from({ length: 50 }, (_, i) =>
-      hit(`3${i.toString().padStart(3, '0')}`, {
-        recid: `3${i.toString().padStart(3, '0')}`,
-        type: { primary: 'Environment' },
-      }),
-    );
-    serve({ docs: DOCS, linked: searchBody(fifty, { total: 50 }) });
-    expect(success(await run({ recid: '9001' }))).not.toHaveProperty('notice');
-  });
+  it.each([50, 51])(
+    'displays the entire first page of %i candidates without an experiment',
+    async (total) => {
+      const fifty = Array.from({ length: 50 }, (_, i) =>
+        hit(`3${i.toString().padStart(3, '0')}`, {
+          recid: `3${i.toString().padStart(3, '0')}`,
+          type: { primary: 'Environment' },
+        }),
+      );
+      serve({ records: { '3': hit('3', { recid: '3' }) }, linked: searchBody(fifty, { total }) });
+      const result = success(await run({ recid: '3' }));
+      expect(result.environment_records).toHaveLength(50);
+      if (total === 50) expect(result).not.toHaveProperty('notice');
+      else
+        expect(result.notice).toBe(
+          'Linked search found 51 candidates (page limit 50, 50 displayed). Page through cern_opendata_search_records with query use_with.links.recid:3.',
+        );
+    },
+  );
 
   it('composes the fragments in order: degrade or empty first, guide notes, then the overflow', async () => {
     const record = withLinks('9122', [
@@ -1190,10 +1323,12 @@ describe('cern_opendata_get_analysis_env notices', () => {
       'Guide cms-guide-docker has no section anchored nowhere',
       'Guide gone was not found',
       'Guide c was not fetched',
-      '90 records link to this one',
+      '90 candidates',
     ].map((fragment) => notice.indexOf(fragment));
     expect(order.every((position) => position >= 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
+    expect(notice).not.toContain('run_period:');
+    expect(notice).not.toContain('software.environment_recid');
   });
 
   it('writes the notice into the text trailer, and nothing when there is none', async () => {
@@ -1476,7 +1611,7 @@ describe('cern_opendata_get_analysis_env format', () => {
       '**Type:** Dataset (Collision, Derived) · **Experiment:** CMS, ATLAS · **Run periods:** Run2011A, Run2012B',
     );
     expect(text).toContain(
-      '**Release:** CMSSW_10_6_30 · **Global tag:** 106X_dataRun2_v37 · **Environment record:** 9003',
+      '**Release:** CMSSW_10_6_30 · **Global tag:** 106X_dataRun2_v37 · **Named environment or software record:** 9003',
     );
     expect(text).toContain('- cmsopendata/cmssw_10_6_30 (registry: dockerhub)');
     expect(text).toContain('**Environment description:**\n```\nEnvironment notes.\n```');
@@ -1484,7 +1619,7 @@ describe('cern_opendata_get_analysis_env format', () => {
     expect(text).toContain(
       '| 11 | condition | Condition data | Run2011A | https://opendata.cern.ch/record/11 |',
     );
-    expect(text).toContain('### Example software (1)');
+    expect(text).toContain('### Linked software (1)');
     expect(text).toContain(
       '| 101 | CMS analysis example: Higgs to four leptons | Analysis | GPL-3.0-only | https://github.com/cms-opendata-analyses/HiggsExample | https://opendata.cern.ch/record/101 |',
     );
@@ -1510,11 +1645,11 @@ describe('cern_opendata_get_analysis_env format', () => {
       '**Type:** Not available · **Experiment:** Not available · **Run periods:** Not available',
     );
     expect(text).toContain(
-      '**Release:** Not available · **Global tag:** Not available · **Environment record:** Not available',
+      '**Release:** Not available · **Global tag:** Not available · **Named environment or software record:** Not available',
     );
     expect(text).toContain('**Container images:** none listed');
     expect(text).toContain('### Environment records (0)\nNone found.');
-    expect(text).toContain('### Example software (0)\nNone found.');
+    expect(text).toContain('### Linked software (0)\nNone found.');
     expect(text).toContain('### Guides (0)\nNone linked.');
     expect(text).toContain('### Other links (0)\nNone.');
     expect(text).not.toMatch(/undefined|null|NaN/);
@@ -1597,7 +1732,7 @@ describe('cern_opendata_get_analysis_env format', () => {
       '**Type:** Dataset (Col lision) · **Experiment:** CMS  ## x, ATLAS\\|y · **Run periods:** Run2012',
     );
     expect(text).toContain(
-      '**Release:** CMSSW # 1 · **Global tag:** GT\\|1 \\[x\\] · **Environment record:** 5 6',
+      '**Release:** CMSSW # 1 · **Global tag:** GT\\|1 \\[x\\] · **Named environment or software record:** 5 6',
     );
     expect(text).toContain('- img - bad (registry: reg  istry)');
     expect(text).toContain('| 12 | vm | Env # Heading \\| cell | P 1 |');

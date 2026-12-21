@@ -1,8 +1,7 @@
 /**
  * @fileoverview Tests for the paging arithmetic in the list-tool enrichment
  * helpers: `smallerPage`, the smaller page a too-large search suggests, which
- * must start at the same match and keep its limit a divisor of the
- * 10,000-match window.
+ * must start at the same match and stay within the 10,000-match window.
  * @module tests/tools/enrichment.test
  */
 
@@ -13,6 +12,8 @@ describe('smallerPage', () => {
   it.each([
     // limit, page, bound → limit, page
     [1000, 3, 250, 250, 9],
+    [999, 1, 249.75, 200, 1],
+    [997, 2, 249.25, 1, 998],
     [1000, 1, 958.7, 625, 1],
     [1000, 1, 250.9, 250, 1],
     [100, 2, 25, 25, 5],
@@ -34,5 +35,19 @@ describe('smallerPage', () => {
   it('has no smaller page at limit 1', () => {
     expect(smallerPage(1, 1, 0.25)).toBeUndefined();
     expect(smallerPage(1, 9000, 10)).toBeUndefined();
+  });
+
+  it.each([
+    [999, 2, 249.75, 111, 10],
+    [333, 3, 83.25, 74, 10],
+    [999, 10, 249.75, 243, 38],
+    [999, 2, 332.99, 111, 10],
+    [999, 2, 333, 333, 4],
+    [999, 2, 1000, 333, 4],
+    [333, 3, 0.1, 1, 667],
+  ])('resumes non-tiling limit %i, page %i at bound %d', (limit, page, bound, size, next) => {
+    expect(smallerPage(limit, page, bound)).toEqual({ limit: size, page: next });
+    expect((next - 1) * size).toBe((page - 1) * limit);
+    expect(next * size).toBeLessThanOrEqual(10_000);
   });
 });

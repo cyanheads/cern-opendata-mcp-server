@@ -1,8 +1,8 @@
 /**
  * @fileoverview cern_opendata_get_analysis_env — assemble what is needed to
  * analyse one record: its container images, CMSSW release and global tag; the
- * condition, VM and validation records for its run periods and the software
- * that declares it works with the record (one search); and quoted sections of
+ * environments for its run periods and Environment or Software records
+ * named in system_details or linking back (one search); and quoted sections of
  * the first two guides the record links (one doc GET each). Legs 2 and 3 run
  * together after the record lookup and degrade with a notice.
  * @module mcp-server/tools/definitions/get-analysis-env.tool
@@ -17,6 +17,7 @@ import {
   fencedLines,
   referenceDefinitions,
 } from '@/services/cern-opendata/guide-markdown.js';
+import { classifyIdentifier } from '@/services/cern-opendata/identifiers.js';
 import {
   definedOnly,
   pathSegment,
@@ -43,7 +44,7 @@ import type { RawHit, RawLink } from '@/services/cern-opendata/types.js';
 import { composeNotice } from '../enrichment.js';
 import { recidInput } from '../inputs.js';
 
-/** Leg-2 page size: linked environment and software records shown. */
+/** Candidates read before excluding self and unrelated record types. */
 const LINKED_CAP = 50;
 /** Guides fetched per call (Decision 18). */
 const GUIDES_FETCHED = 2;
@@ -263,7 +264,7 @@ const ExampleSoftwareSchema = z
       .describe('Source code repository URL, when stated.'),
     portal_url: z.string().describe('The record page on the portal.'),
   })
-  .describe('One Software record that declares it works with this record.');
+  .describe('One linked Software record, including analysis frameworks.');
 
 const GuideSchema = z
   .object({
@@ -328,7 +329,10 @@ const GetAnalysisEnvOutput = z.object({
             .describe('One container image.'),
         )
         .describe('Environment images; empty when none listed.'),
-      environment_recid: z.string().optional().describe('Stated VM/container environment recid.'),
+      environment_recid: z
+        .string()
+        .optional()
+        .describe('Environment or Software record id as stated in system_details.'),
       description: z
         .string()
         .optional()
@@ -337,10 +341,12 @@ const GetAnalysisEnvOutput = z.object({
     .describe("The record's own software environment (system_details)."),
   environment_records: z
     .array(EnvironmentRecordSchema)
-    .describe('Condition, VM and validation records for the run periods, and others linking here.'),
+    .describe(
+      'Environment records named in system_details, linking back or matching a run period.',
+    ),
   example_software: z
     .array(ExampleSoftwareSchema)
-    .describe('Software records that declare they work with this record.'),
+    .describe('Software records named in system_details or linking back to this record.'),
   guides: z.array(GuideSchema).describe('Every portal guide linked in the usage section.'),
   other_links: z
     .array(
@@ -406,7 +412,7 @@ function renderGuide(guide: GuideOut): string[] {
 export const getAnalysisEnv = tool('cern_opendata_get_analysis_env', {
   title: 'Get CERN Open Data Analysis Environment',
   description:
-    "Assemble what is needed to analyse a record: its container images, CMSSW release and global tag; the condition-data, VM and validated-run records for its run periods; example software that declares it works with the record; and quoted sections of the guides the record links (the first two are fetched). Container images, software and guide code are licensed separately from the CC0 data. Use cern_opendata_list_files for the record's files.",
+    "Get a record's container images, CMSSW release, global tag and sections from its first two linked guides. One search checks up to 50 candidates in the first experiment when stated. It finds Environment and Software records named in system_details or linking back, plus environments for the record's run periods. Container images, software and guide code are licensed separately from the CC0 data. Use cern_opendata_list_files for the record's files.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     recid: recidInput().describe(
@@ -434,7 +440,7 @@ export const getAnalysisEnv = tool('cern_opendata_get_analysis_env', {
     {
       reason: 'rate_limited',
       code: JsonRpcErrorCode.RateLimited,
-      when: "The portal's 60-a-minute budget is spent: it answered 429, or the request could not start within the call's deadline. data.retryAfter is set.",
+      when: 'The portal answered 429, a rate limit prevented a timely start, or the wait for a request slot expired. data.retryAfter is set.',
       recovery:
         'Wait the retryAfter seconds given in this error (the portal allows 60 requests a minute per IP), then call cern_opendata_get_analysis_env again with the same arguments.',
       retryable: true,
@@ -497,14 +503,23 @@ export const getAnalysisEnv = tool('cern_opendata_get_analysis_env', {
     const fetchSlugs = [...new Set(guides.slice(0, GUIDES_FETCHED).map((guide) => guide.slug))];
 
     const periods = (runPeriod ?? []).filter((period) => QUERYABLE_RUN_PERIOD.test(period));
-    const q =
-      periods.length > 0
-        ? `use_with.links.recid:${recid} OR (type.primary:Environment AND run_period:(${periods.map((p) => `"${p}"`).join(' OR ')}))`
-        : `use_with.links.recid:${recid}`;
+    const details = systemDetailsOf(meta);
+    const named = details?.environment_recid
+      ? classifyIdentifier(details.environment_recid)
+      : undefined;
+    // A prefixed id and its numeric suffix can name different records.
+    const includeNamed = named?.kind === 'recid' && named.value !== recid;
+    const clauses = [`use_with.links.recid:${recid}`];
+    if (periods.length > 0) {
+      clauses.push(
+        `(type.primary:Environment AND run_period:(${periods.map((p) => `"${p}"`).join(' OR ')}))`,
+      );
+    }
+    if (includeNamed) clauses.push(`recid:${named.value}`);
     const [linkedOutcome, ...docOutcomes] = await Promise.allSettled([
       service.searchBuilt(
         {
-          q,
+          q: clauses.join(' OR '),
           ...(experiment?.[0] ? { experiment: [experiment[0]] } : {}),
           size: LINKED_CAP,
           skipFiles: true,
@@ -599,7 +614,6 @@ export const getAnalysisEnv = tool('cern_opendata_get_analysis_env', {
     const exampleSoftware = linkedHits
       .filter((hit) => hit.metadata.type?.primary === 'Software')
       .map(toExampleSoftware);
-    const details = systemDetailsOf(meta);
     if (!details?.release && hasProductionRelease(meta.methodology?.steps)) {
       fragments.push(
         `For the releases used in production, call cern_opendata_get_records with ids ["${noticeValue(recid)}"] and read methodology_steps[].release. This record gives no recommended analysis release.`,
@@ -613,8 +627,16 @@ export const getAnalysisEnv = tool('cern_opendata_get_analysis_env', {
     }
     if (linkedTotal > LINKED_CAP) {
       fragments.push(
-        `${linkedTotal} records link to this one and only ${LINKED_CAP} are shown; call cern_opendata_search_records with query use_with.links.recid:${recid} for the rest.`,
+        `Linked search found ${linkedTotal} candidates (page limit ${LINKED_CAP}, ${environmentRecords.length + exampleSoftware.length} displayed). Page through cern_opendata_search_records with query use_with.links.recid:${noticeValue(recid)}${experiment?.[0] ? ', filtering searches by the first experiment' : ''}.`,
       );
+      if (periods.length > 0) {
+        fragments.push(
+          'Also search with type Environment and query run_period:"PERIOD" for each run period.',
+        );
+      }
+      if (includeNamed) {
+        fragments.push('Look up software.environment_recid with cern_opendata_get_records.');
+      }
     }
     const notice = composeNotice(fragments);
     if (notice) ctx.enrich.notice(notice);
@@ -648,7 +670,7 @@ export const getAnalysisEnv = tool('cern_opendata_get_analysis_env', {
       `**Type:** ${renderRecordType(result.type)} · **Experiment:** ${inlineList(result.experiment)} · **Run periods:** ${inlineList(result.run_period)}`,
       '',
       '### Software',
-      `**Release:** ${inlineOrNA(software.release)} · **Global tag:** ${inlineOrNA(software.global_tag)} · **Environment record:** ${inlineOrNA(software.environment_recid)}`,
+      `**Release:** ${inlineOrNA(software.release)} · **Global tag:** ${inlineOrNA(software.global_tag)} · **Named environment or software record:** ${inlineOrNA(software.environment_recid)}`,
     ];
     if (software.container_images.length > 0) {
       lines.push(
@@ -677,7 +699,7 @@ export const getAnalysisEnv = tool('cern_opendata_get_analysis_env', {
       );
     }
 
-    lines.push('', `### Example software (${result.example_software.length})`);
+    lines.push('', `### Linked software (${result.example_software.length})`);
     if (result.example_software.length === 0) lines.push('None found.');
     else {
       lines.push(

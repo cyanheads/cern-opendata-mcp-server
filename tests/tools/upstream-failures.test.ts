@@ -161,6 +161,8 @@ describe.each(TARGETS)('$name: upstream failures on the wire', (target) => {
     expect(result.isError).toBe(true);
     expect(errorOf(result).code).toBe(JsonRpcErrorCode.RateLimited);
     expect(errorOf(result).data).toMatchObject({ reason: 'rate_limited', retryAfter: 60 });
+    expect(textOf(result)).toContain('local pacing or cooldown');
+    expect(textOf(result)).not.toContain('budget for CERN Open Data');
     expect(http.calls).toHaveLength(50);
   });
 
@@ -445,7 +447,63 @@ async function callWith(
   return { result: outcome.value, requests: http.startedAt.length };
 }
 
+it('reports a server slot timeout with search recovery on both surfaces', async () => {
+  const http = trickleFetch(() => ({
+    chunks: chunked(bodyBytes(emptySearchBody), 5, 5_000, 5_000),
+    end: true,
+  }));
+  installService([], { fetch: http.fetch });
+  const calls = Promise.all(
+    Array.from({ length: 6 }, (_, i) => runToolContract(searchRecords, { query: `q${i}` })),
+  );
+  await vi.advanceTimersByTimeAsync(25_000);
+  for (const result of (await calls).slice(4)) {
+    const error = errorOf(result);
+    expect(error.data).toMatchObject({
+      reason: 'rate_limited',
+      retryAfter: 20,
+      recovery: { hint: expect.stringContaining('call cern_opendata_search_records again') },
+    });
+    expect(error.message).toContain('timed out waiting for a server slot');
+    const text = textOf(result);
+    expect(text).toContain(error.message);
+    expect(text).toContain('retry after 20');
+    expect(text).toContain('call cern_opendata_search_records again');
+    expect(text).not.toContain('is spent');
+  }
+});
+
 describe('search_records: a page too large for one call', () => {
+  it.each([
+    [999, 2, 111, 90],
+    [333, 3, 74, 135],
+  ])('resumes limit %i page %i and covers the window tail', async (limit, page, size, last) => {
+    const { result } = await callWith(
+      searchRecords,
+      { query: 'Higgs', limit, page },
+      () => new Response('{}', { headers: { 'content-length': String(256 * MiB) } }),
+    );
+    const error = errorOf(result);
+    expect(error.data).toMatchObject({
+      reason: 'response_too_large',
+      suggested_limit: size,
+      suggested_page: 10,
+    });
+    expect(error.message).toContain(`limit ${size} and page 10, which starts at the same match`);
+    expect(textOf(result)).toContain(error.message);
+    const tail = await callWith(searchRecords, { query: 'Higgs', limit: size, page: last }, () =>
+      Response.json(searchBody(syntheticHits(size), { total: 11_000 })),
+    );
+    const guidance =
+      'For matches 9991–10000, call cern_opendata_search_records again with limit 10 and page 1000';
+    expect(tail.result.structuredContent).toMatchObject({
+      has_more: false,
+      truncated: true,
+      notice: expect.stringContaining(guidance),
+    });
+    expect(textOf(tail.result, 1)).toContain(guidance);
+  });
+
   it('fails response_too_large naming the limit, both byte counts and a smaller page at the same match', async () => {
     const { result, requests } = await callWith(
       searchRecords,

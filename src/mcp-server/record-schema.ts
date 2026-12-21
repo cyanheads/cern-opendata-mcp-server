@@ -213,7 +213,7 @@ export const RecordSchema = z
         environment_recid: z
           .string()
           .optional()
-          .describe('Record id of the environment record the portal names.'),
+          .describe('Environment or Software record id as stated in system_details.'),
         description: z
           .string()
           .optional()

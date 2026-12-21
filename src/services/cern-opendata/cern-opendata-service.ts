@@ -1183,11 +1183,14 @@ export class CernOpenDataService {
     } catch (error) {
       if (error instanceof McpError && error.data?.reason === 'pacer_shed') {
         const retryAfter = Number(error.data.retryAfter) || DEFAULT_RETRY_AFTER_S;
-        throw rateLimited(
-          `This server's request budget for ${SERVICE_LABEL} (60 a minute per client IP) is spent; retry after ${retryAfter} s.`,
-          { reason: 'rate_limited', retryAfter },
-          { cause: error },
-        );
+        // Only the header gate omits shedKind. A projected wait can include a 429 cooldown.
+        const message =
+          error.data.shedKind === 'wait_elapsed'
+            ? `The request to ${SERVICE_LABEL} timed out waiting for a server slot. Retry after ${retryAfter} s.`
+            : error.data.shedKind === 'wait_projected'
+              ? `The server's local pacing or cooldown would delay the request to ${SERVICE_LABEL} past its queue limit. Retry after ${retryAfter} s.`
+              : error.message;
+        throw rateLimited(message, { reason: 'rate_limited', retryAfter }, { cause: error });
       }
       if (spec.tooLarge && !ctx.signal?.aborted && error instanceof McpError) {
         const report = tooLargeReport(error, reading.body, ROUTES[spec.route].limitBytes);

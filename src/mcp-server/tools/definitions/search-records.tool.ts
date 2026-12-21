@@ -41,6 +41,7 @@ import {
 } from '@/services/cern-opendata/text.js';
 import type { ResponseTooLarge, SearchParams, SortKey } from '@/services/cern-opendata/types.js';
 import {
+  COLLISION_ENERGY_LIMIT,
   PARAM_TOPIC,
   SEARCHABLE_TYPE_PRIMARIES,
   SPELLING_EXPANSIONS,
@@ -442,8 +443,8 @@ export const searchRecords = tool('cern_opendata_search_records', {
     experiment: vocabularyListInput('experiment', 9).describe(
       'Up to 9 experiments (OR): ALICE, ATLAS, CMS, DELPHI, JADE, LHCb, OPERA, PHENIX, TOTEM. Case normalized.',
     ),
-    collision_energy: vocabularyListInput('collision_energy', 15).describe(
-      'Up to 15 energies (OR), e.g. 7TeV, 8TeV, 13TeV, 5.02TeV. "13TeV, 13.6TeV" is one value/item.',
+    collision_energy: vocabularyListInput('collision_energy', COLLISION_ENERGY_LIMIT).describe(
+      `Up to ${COLLISION_ENERGY_LIMIT} energies (OR), e.g. 7TeV, 8TeV, 13TeV, 5.02TeV. "7 TeV and 8 TeV" and "13TeV, 13.6TeV" each count as one value.`,
     ),
     collision_type: vocabularyListInput('collision_type', 6).describe(
       'Up to 6 collision types (OR): pp, PbPb, pPb, e+e-, Interfill. PbPb also matches Pb-Pb.',
@@ -582,7 +583,7 @@ export const searchRecords = tool('cern_opendata_search_records', {
     {
       reason: 'rate_limited',
       code: JsonRpcErrorCode.RateLimited,
-      when: "The portal's 60-a-minute budget is spent: it answered 429, or the request could not start within the call's deadline. data.retryAfter is set.",
+      when: 'The portal answered 429, a rate limit prevented a timely start, or the wait for a request slot expired. data.retryAfter is set.',
       recovery:
         'Wait the retryAfter seconds given in this error (the portal allows 60 requests a minute per IP), then call cern_opendata_search_records again with the same arguments.',
       retryable: true,

@@ -477,6 +477,30 @@ describe('cern_opendata_get_validated_runs list recid and the twin rule', () => 
 describe('cern_opendata_get_validated_runs dataset recid', () => {
   const dataset = collisionDatasetHit;
 
+  it('warns when the linked list covers an additional period', async () => {
+    const record = datasetLinkingLists('6108', { abstract: ['1002'] });
+    serve({ records: { '6108': record } });
+    const response = await run({ recid: '6108' });
+    expect(success(response).notice).toContain("not only the dataset's Run2012B");
+    expect(textOf(response, 1)).toContain("not only the dataset's Run2012B");
+  });
+
+  it.each(['Run-2012 B', '2012_B'])('keeps equivalent period %s in scope', async (period) => {
+    const record = datasetLinkingLists('6108', { abstract: ['1002'] }, { run_period: [period] });
+    serve({
+      records: { '6108': record },
+      specs: [{ recid: '1002', key: KEY_1002, periods: ['Run2012B'] }],
+    });
+    const response = await run({ recid: '6108' });
+    expect(success(response)).toMatchObject({
+      dataset: { run_period: [period] },
+      list: { recid: '1002', run_periods: ['Run2012B'] },
+    });
+    expect(success(response)).not.toHaveProperty('notice');
+    expect(textOf(response)).toContain(period);
+    expect(JSON.stringify(response.content)).not.toContain('lists no run numbers');
+  });
+
   it('selects the list a dataset links, reading the dataset record, then the file', async () => {
     const { http } = serve({ records: { '6004': dataset } });
     const result = success(await run({ recid: '6004' }));
@@ -601,6 +625,16 @@ describe('cern_opendata_get_validated_runs dataset recid', () => {
       expect(textOf(result).split(hint)).toHaveLength(2);
     },
   );
+
+  it('suggests the canonical period while preserving the unlinked dataset spelling', async () => {
+    const record = datasetLinkingLists('6107', {}, { run_period: ['Run-2012 B'] });
+    serve({ records: { '6107': record } });
+    const result = await run({ recid: '6107' });
+    const error = errorOf(result);
+    expect(error.data).toMatchObject({ reason: 'no_validated_runs', run_period: ['Run-2012 B'] });
+    expect(hintOf(error)).toContain('with run_period Run2012B.');
+    expect(textOf(result)).toContain('with run_period Run2012B.');
+  });
 
   it('carries the variant into the call routed to one of several covered run periods', async () => {
     const d = datasetLinkingLists('6107', {}, { run_period: ['Run2012B', 'HIRun2010'] });
@@ -1166,6 +1200,67 @@ describe('cern_opendata_get_validated_runs selection inside run_bounds', () => {
 });
 
 describe('cern_opendata_get_validated_runs run period', () => {
+  it.each(['Run 2016G', 'Run-2016G', 'Run_2016G', '2016 G', 'run\n2016_-g'])(
+    'preserves variant, canonical scope and paging for %s',
+    async (run_period) => {
+      const periods = ['Run2016B', 'Run2016G'];
+      serve({
+        specs: [
+          { recid: '14220', key: 'Collisions16_JSON.txt', periods },
+          { recid: '14221', key: 'Collisions16_JSON_MuonPhys.txt', periods },
+        ],
+        files: { '14220': syntheticRuns(3), '14221': syntheticRuns(3) },
+      });
+      for (const [variant, recid] of [
+        [undefined, '14220'],
+        ['muons_only', '14221'],
+      ] as const) {
+        const response = await run({ run_period, variant, run_min: 1001, limit: 1 });
+        const page = success(response);
+        expect(page.list?.recid).toBe(recid);
+        expect(page.runs.map((r) => r.run)).toEqual([1001]);
+        for (const text of [page.notice, textOf(response, 1)]) {
+          expect(text).toContain(`Run period Run2016G selected list ${recid}`);
+          expect(text).toContain('Runs are filtered from 1001 onward.');
+          expect(text).toContain('run_min set to 1002');
+        }
+      }
+    },
+  );
+
+  it('preserves ambiguity, HI prefixes and the collection spelling on both surfaces', async () => {
+    serve({
+      specs: [
+        ...ALL_LIST_SPECS,
+        { recid: '14200', key: '900GeV.json', periods: ['Commissioning2010'] },
+        { recid: '14201', key: '7TeV.json', periods: ['Commissioning2010'] },
+        { recid: '9999', key: 'test.json', periods: ['Run-2099_A'] },
+      ],
+    });
+    for (const [run_period, canonical, ids] of [
+      ['HI Run-2010', 'HIRun2010', ['14202']],
+      ['Commissioning_2010', 'Commissioning2010', ['14200', '14201']],
+      ['Run 2011A', 'Run2011A', ['1001', '14206', '14208']],
+      ['2099A', 'Run-2099_A', ['9999']],
+    ] as const) {
+      const response = await run({ run_period });
+      const page = success(response);
+      expect(page.matched_lists.map((list) => list.recid)).toEqual(ids);
+      expect(page.list?.recid).toBe(ids.length === 1 ? ids[0] : undefined);
+      expect(page.matched_lists[0]?.run_periods).toContain(canonical);
+      expect(textOf(response)).toContain(canonical);
+    }
+  });
+
+  it.each(['Run2016X', 'Run-2016X', '2010', 'Run.2012B', '---'])(
+    'keeps the trimmed spelling of an unmatched period %s',
+    async (period) => {
+      serve();
+      const error = errorOf(await run({ run_period: ` ${period} ` }));
+      expect(error.data).toMatchObject({ reason: 'no_validated_runs', run_period: period });
+    },
+  );
+
   it('keeps list-recid and single-period selection free of a period-scope notice', async () => {
     serve({
       specs: [{ recid: '77', key: 'a.json', periods: ['Run2099Z'] }],

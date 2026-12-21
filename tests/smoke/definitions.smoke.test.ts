@@ -232,6 +232,16 @@ describe('definition smoke test', () => {
     expect(entry?.when).toContain('Also raised when a search answers 404');
   });
 
+  it.each([...UPSTREAM_TOOLS, recordResource])(
+    '$name distinguishes a queue timeout from a portal rate limit',
+    (definition) => {
+      const entry = definition.errors?.find((candidate) => candidate.reason === 'rate_limited');
+      expect(entry?.when).toContain('429');
+      expect(entry?.when).toContain('request slot');
+      expect(entry?.when).toContain('retryAfter');
+    },
+  );
+
   it.each(LIST_TOOLS)('%s declares the required list enrichment fields', (name) => {
     const tool = allToolDefinitions.find((candidate) => candidate.name === name);
     expect(Object.keys(tool?.enrichment ?? {})).toEqual(

@@ -51,12 +51,16 @@ const OTHER_VARIANT: Record<RunListVariant, RunListVariant> = {
   muons_only: 'full',
 };
 
-/** The list's own spelling of `period`, matched case-insensitively; a bare `2012B` matches `Run2012B`. */
+function periodKey(period: string): string {
+  return period.toLowerCase().replace(/[\s_-]+/g, '');
+}
+
+/** Return the collection spelling, including the optional Run prefix when present. */
 function periodIn(list: ValidatedRunList, period: string): string | undefined {
-  const key = period.toLowerCase();
+  const key = periodKey(period);
   return list.run_periods.find((p) => {
-    const lower = p.toLowerCase();
-    return lower === key || lower === `run${key}`;
+    const candidate = periodKey(p);
+    return candidate === key || candidate === `run${key}`;
   });
 }
 
@@ -95,8 +99,11 @@ function outsideDatasetRange(
 
 /** Whether the list covers a period outside the supplied periods. */
 function spansBeyond(list: ValidatedRunList, periods: readonly string[] | undefined): boolean {
-  const own = new Set(periods?.map((p) => p.toLowerCase()));
-  return list.run_periods.some((p) => !own.has(p.toLowerCase()));
+  const own = new Set(periods?.map(periodKey));
+  return list.run_periods.some((period) => {
+    const key = periodKey(period);
+    return !own.has(key) && !(key.startsWith('run') && own.has(key.slice(3)));
+  });
 }
 
 /** Which selector the call uses; exactly one of `recid` and `run_period` is required. */
@@ -358,7 +365,7 @@ export const getValidatedRuns = tool('cern_opendata_get_validated_runs', {
         z.string().max(40).optional(),
       ),
     ).describe(
-      'Select certification lists covering a CMS run period such as Run2012B, matched case-insensitively. 2012B also matches Run2012B. A list may cover additional periods. Set run_min and run_max to filter the returned runs. Give this or recid. cern_opendata_list_reference with topic run_periods lists the periods.',
+      'Select certification lists covering a CMS run period. Matching ignores case, whitespace, hyphens and underscores. Run 2012B and 2012B both match Run2012B. A list may cover additional periods. Set run_min and run_max to filter the returned runs. Give this or recid. cern_opendata_list_reference with topic run_periods lists the periods.',
     ),
     variant: blankAsUnset(z.enum(['full', 'muons_only']).optional()).describe(
       'full (every detector certified) or muons_only (certified for muon physics). Omitted: a list recid is used as named; a dataset recid or run_period selects full.',
@@ -417,7 +424,7 @@ export const getValidatedRuns = tool('cern_opendata_get_validated_runs', {
     {
       reason: 'rate_limited',
       code: JsonRpcErrorCode.RateLimited,
-      when: "The portal's 60-a-minute budget is spent: it answered 429, or the request could not start within the call's deadline. data.retryAfter is set.",
+      when: 'The portal answered 429, a rate limit prevented a timely start, or the wait for a request slot expired. data.retryAfter is set.',
       recovery:
         'Wait the retryAfter seconds given in this error (the portal allows 60 requests a minute per IP), then call cern_opendata_get_validated_runs again with the same arguments.',
       retryable: true,

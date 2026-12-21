@@ -898,6 +898,8 @@ describe('429 and rate limiting', () => {
     expect(shed.data).toMatchObject({ reason: 'rate_limited' });
     expect(shed.data?.retryAfter).toBeGreaterThan(50);
     expect(shed.data?.retryAfter).toBeLessThanOrEqual(60);
+    expect(shed.cause).toMatchObject({ data: { shedKind: 'wait_projected' } });
+    expect(shed.message).toContain('local pacing or cooldown');
     expect(http.calls).toHaveLength(1);
 
     await vi.advanceTimersByTimeAsync(61_000);
@@ -907,6 +909,47 @@ describe('429 and rate limiting', () => {
   });
 
   describe('pacer shed', () => {
+    it('keeps the queue timeout cause and retry delay when all slots stay occupied', async () => {
+      const http = trickleFetch(() => ({
+        chunks: chunked(bodyBytes(emptySearchBody), 5, 5_000, 5_000),
+        end: true,
+      }));
+      const { service, ctx } = makeService([], { fetch: http.fetch });
+      const calls = Promise.allSettled(
+        Array.from({ length: 7 }, () => service.search({ size: 1 }, service.startBudget(), ctx)),
+      );
+      await vi.advanceTimersByTimeAsync(25_000);
+      const results = await calls;
+      expect(http.startedAt).toHaveLength(4);
+      for (const result of results.slice(0, 4)) expect(result.status).toBe('fulfilled');
+      for (const result of results.slice(4)) {
+        expect(result).toMatchObject({
+          status: 'rejected',
+          reason: {
+            code: JsonRpcErrorCode.RateLimited,
+            data: { reason: 'rate_limited', retryAfter: 20 },
+            cause: { data: { reason: 'pacer_shed', shedKind: 'wait_elapsed' } },
+            message: expect.stringContaining('timed out waiting for a server slot'),
+          },
+        });
+      }
+    });
+
+    it('starts queued calls when four held slots open after nine seconds', async () => {
+      const http = trickleFetch(() => ({
+        chunks: [{ atMs: 9_000, bytes: bodyBytes(emptySearchBody) }],
+        end: true,
+      }));
+      const { service, ctx } = makeService([], { fetch: http.fetch });
+      const start = Date.now();
+      const calls = Promise.all(
+        Array.from({ length: 7 }, () => service.search({ size: 1 }, service.startBudget(), ctx)),
+      );
+      await vi.advanceTimersByTimeAsync(18_000);
+      expect(await calls).toHaveLength(7);
+      expect(http.startedAt.map((at) => at - start)).toEqual([0, 0, 0, 0, 9000, 9000, 9000]);
+    });
+
     it('sheds the 51st request inside a minute as rate_limited with retryAfter, before any request', async () => {
       const { service, http, ctx } = makeService([docRoute(jsonResponse(DOC_BODY))]);
       for (let i = 0; i < 50; i++) {
@@ -921,6 +964,8 @@ describe('429 and rate limiting', () => {
       expect(failure.data).toMatchObject({ reason: 'rate_limited', retryAfter: 60 });
       expect(failure.cause).toBeInstanceOf(McpError);
       expect((failure.cause as McpError).data).toMatchObject({ reason: 'pacer_shed' });
+      expect(failure.cause).toMatchObject({ data: { shedKind: 'wait_projected' } });
+      expect(failure.message).toContain('local pacing or cooldown');
       expect(http.calls).toHaveLength(50);
     });
 
@@ -1036,6 +1081,8 @@ describe('header gate', () => {
     expect(failure).toBeInstanceOf(McpError);
     expect(failure.code).toBe(JsonRpcErrorCode.RateLimited);
     expect(failure.data).toMatchObject({ reason: 'rate_limited', retryAfter: 55 });
+    expect((failure.cause as McpError).data).not.toHaveProperty('shedKind');
+    expect(failure.message).toContain('rate-limit window resets in 55 s');
     expect((failure.cause as McpError).data).toMatchObject({ reason: 'pacer_shed' });
     expect(clock.sleeps).toEqual([]);
     expect(http.calls).toHaveLength(1);

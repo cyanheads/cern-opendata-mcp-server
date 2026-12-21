@@ -692,6 +692,59 @@ describe('cern_opendata_search_records on the wire', () => {
 });
 
 describe('cern_opendata_search_records applied_filters', () => {
+  it.each([
+    ['file_type', 'rntuple', 'RNTuple'],
+    ['file_type', 'RN Tuple', 'RNTuple'],
+    ['collision_energy', '7 tev and 8 tev', '7 TeV and 8 TeV'],
+    ['collision_energy', '7TeV AND 8TeV', '7 TeV and 8 TeV'],
+  ] as const)('sends and echoes the canonical %s for %s', async (param, raw, canonical) => {
+    const { http } = serve(emptySearchBody);
+    const result = await run({ [param]: [raw] });
+    expect(paramsOf(http).getAll(param)).toEqual([canonical]);
+    expect(success(result).applied_filters).toMatchObject({ [param]: [canonical] });
+    expect(success(result).applied_filters).not.toHaveProperty('unrecognized_values');
+    expect(textOf(result, 1)).toContain(`**${param}:** ${canonical}`);
+    expect(textOf(result, 1)).not.toContain('unrecognized_values');
+  });
+
+  it('accepts the complete energy vocabulary and rejects a seventeenth distinct item', async () => {
+    const { http } = serve(emptySearchBody);
+    const energies = [
+      '0.9TeV',
+      '0TeV',
+      '2.76TeV',
+      '5.02TeV',
+      '5TeV',
+      '7TeV',
+      '8TeV',
+      '7 TeV and 8 TeV',
+      '12GeV',
+      '13TeV',
+      '13.6TeV',
+      '13TeV, 13.6TeV',
+      '89-94 GeV',
+      '130-140 GeV',
+      '161-174 GeV',
+      '181-210 GeV',
+    ];
+    const page = success(await run({ collision_energy: energies }));
+    expect(paramsOf(http).getAll('collision_energy')).toEqual(energies);
+    expect(page.applied_filters).not.toHaveProperty('unrecognized_values');
+    const extra = await run({ collision_energy: [...energies, '14TeV'] });
+    expect(errorOf(extra).data).toMatchObject({ reason: 'invalid_arguments' });
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it('keeps the 20-format limit independent of the file vocabulary size', async () => {
+    const { http } = serve(emptySearchBody);
+    const formats = Array.from({ length: 20 }, (_, i) => `format-${i}`);
+    success(await run({ file_type: formats }));
+    expect(paramsOf(http).getAll('file_type')).toEqual(formats);
+    const extra = await run({ file_type: [...formats, 'root'] });
+    expect(errorOf(extra).data).toMatchObject({ reason: 'invalid_arguments' });
+    expect(http.calls).toHaveLength(1);
+  });
+
   it('echoes the parsed filters as sent', async () => {
     serve(emptySearchBody);
     const { applied_filters } = success(

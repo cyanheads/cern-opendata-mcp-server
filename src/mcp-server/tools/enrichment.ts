@@ -85,9 +85,9 @@ const WINDOW_DIVISORS = Array.from({ length: PAGE_WINDOW }, (_, i) => i + 1).fil
 );
 
 /**
- * A smaller page starting at the same match as `page` does at `limit`: the
- * largest limit, at most `bound` and at least 1, that divides both the
- * 10,000-match window and the page's start offset, with the page it starts.
+ * Resume at the same match under the byte estimate. Tile the window from
+ * page one or when the original limit already tiles it. Otherwise only the
+ * offset needs to divide evenly, since lastPageNotice covers the tail.
  * Undefined at limit 1, the smallest.
  */
 export function smallerPage(
@@ -97,12 +97,14 @@ export function smallerPage(
 ): { limit: number; page: number } | undefined {
   if (limit <= 1) return;
   const offset = (page - 1) * limit;
-  const cap = Math.min(limit - 1, Math.max(1, Math.floor(bound)));
-  let smaller = 1;
-  for (const divisor of WINDOW_DIVISORS) {
-    if (divisor <= cap && offset % divisor === 0) smaller = divisor;
+  const mustTileWindow = offset === 0 || PAGE_WINDOW % limit === 0;
+  const cap = Math.min(limit - 1, Math.floor(bound));
+  for (let size = cap; size > 1; size--) {
+    if (offset % size === 0 && (!mustTileWindow || PAGE_WINDOW % size === 0)) {
+      return { limit: size, page: offset / size + 1 };
+    }
   }
-  return { limit: smaller, page: offset / smaller + 1 };
+  return { limit: 1, page: offset + 1 };
 }
 
 /**
