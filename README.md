@@ -62,7 +62,7 @@ Tool-only clients get the same data from `cern_opendata_get_records`.
 - Optional `query` (an OpenSearch `query_string`, up to 500 characters) plus OR-list filters `type`, `experiment`, `category` (physics category, `Higgs Physics::Standard Model`), `keywords`, `collision_energy`, `collision_type`, `file_type`, `availability`, `collection`, and the LHCb `magnet_polarity`, `stripping_stream` and `stripping_version`, each an array of values; `year_from`/`year_to` and `min_events`/`max_events` bound the data-taking year and event count
 - `sort` (`bestmatch`, `mostrecent` for newest `date_published` first, `title`, `title_desc`), `limit` up to 1,000 (default 10) and `page` from 1, counting pages of the limit applied. `page × limit` past 10,000 fails as `page_window_exceeded`
 - Compact `hits` with recids and the portal's `created` and `updated` timestamps as sent (`created` is when the current portal database stored the record, an ingest date for records released before November 2024), plus thirteen live `facets` that each ignore their own filter (`type` and `category` with up to 10 secondary values each, and `subtypes_other_count` or `subcategories_other_count` when the portal cuts that list); `applied_filters` echoes what ran, and values outside the verified vocabulary appear under `unrecognized_values`
-- A page's size follows the records it holds. A page that cannot arrive within the 50-second call, or passes the 64 MiB the server reads for one search, fails as `response_too_large` with a `suggested_limit` and `suggested_page` that start at the same match
+- A page's size follows the records it holds. A page that cannot arrive within the 50-second call, or passes the 64 MiB the server reads for one search, fails as `response_too_large`. Use `suggested_limit` and `suggested_page` to resume at the same match. At limit 1, narrow the search with filters.
 
 ---
 
@@ -90,14 +90,16 @@ Tool-only clients get the same data from `cern_opendata_get_records`.
 ### `cern_opendata_get_analysis_env` <sub>tool</sub>
 
 - `recid` is required. `software` carries the record's own container images, analysis release, global tag and environment recid. When only production-step releases are available, the notice points to `methodology_steps[].release` in the full record.
-- `environment_records` (condition, VM, validation) for the record's run periods and `example_software` that declares it works with the record, up to 50 between them; `guides` quotes the linked section of the first two portal guides, each capped at 12,000 characters, with the `[label]: url` reference definitions the quote links through from elsewhere in the guide, and a cut names the `cern_opendata_get_records` `body_offset` that reads on from it
+- `environment_records` and `example_software` come from the first 50 matches for records linking back, environments covering the same run periods, or the record named by `software.environment_recid`. The search uses the first experiment when present. A named record can fall outside that page.
+- `guides` quotes the linked sections of the first two portal guides, each capped at 12,000 characters. Quotes include reference definitions from elsewhere in the guide. A cut names the `cern_opendata_get_records` `body_offset` to continue reading.
 - Always `separately_licensed: true`; linked records or guides that can't be read leave a `notice` instead of failing the call
 
 ---
 
 ### `cern_opendata_get_validated_runs` <sub>tool</sub>
 
-- Exactly one of `recid` (a CMS collision dataset or a validated-run list) or `run_period` (`Run2012B`; `2012B` also matches); `variant` `full` or `muons_only`; `run_min`/`run_max`; `limit` up to 2,000 (default 200)
+- Select a CMS collision dataset or validated-run list by `recid`, or supply `run_period`. Matching ignores case, whitespace, hyphens and underscores. `Run2012B`, `Run-2012B` and `2012 B` select the same period.
+- Optional `variant` (`full` or `muons_only`), `run_min`/`run_max` and `limit` up to 2,000 (default 200)
 - With neither bound supplied, a dataset `recid` uses its first and last listed runs as `run_bounds`; one bound alone leaves the other side open, and a notice names the bounds that keep to the dataset. A period selects a certification list that may span several periods. Use a dataset recid or specify run bounds to narrow the rows. The summary covers the whole selected list, and `selection` counts the runs and luminosity sections inside `run_bounds`. When several lists match, `matched_lists` names them and no runs are read.
 - Each run carries `lumi_sections` and `lumi_ranges`; `list.https_url` downloads the whole list file. CMS only: other records fail as `no_validated_runs`
 
@@ -155,7 +157,7 @@ This server is an independent project and is not affiliated with or endorsed by 
 
 ## Known limitations
 
-- **60 requests a minute per client IP.** The portal publishes this limit; the server paces itself to 50 a minute, and a call that cannot start within its deadline fails as `rate_limited` with `retryAfter`. A hosted deployment shares one budget across every user behind its egress IP. `cern_opendata_get_analysis_env` costs 2–4 requests and `cern_opendata_get_validated_runs` 1–4, since it reads its list file on every call.
+- **60 requests a minute per client IP.** The server shares 50 starts a minute and four request slots across callers. A request can wait up to 20 seconds for a slot. If the wait expires or a rate limit blocks the call, `rate_limited` gives the delay in `retryAfter` seconds. Before retries, `cern_opendata_get_analysis_env` makes 2–4 requests plus one if a prefixed ID needs a numeric lookup. `cern_opendata_get_validated_runs` makes up to four requests. It can return several candidates from cache and reads the list file only when one list is selected.
 - **Page size follows the records matched.** A hit runs from about 2 KB to 98 KB, so a 1,000-hit page can weigh 44–83 MB, past the 64 MiB the server reads for one search at the top of that range, and not arrive within the 50-second call, and a lookup of large documentation pages is the same. The call then fails as `response_too_large` with a smaller page or identifier count to try.
 - **10,000-result window.** Search and trigger-path paging reach only the first 10,000 matches; narrow deeper result sets with filters.
 - **Facet lists are partial.** Terms facets return the first 10 values alphabetically (`file_type` up to 100), with the rest counted in `other_count`, and each `type` and `category` bucket its first 10 secondary values, with the rest counted in `subtypes_other_count` or `subcategories_other_count` (an unfiltered search hides `Supplementaries::Trigger` this way). These are summed counts of values, not record counts; `cern_opendata_list_reference` lists every value, and a `Primary::Secondary` filter's `totalCount` counts its records.

@@ -109,7 +109,7 @@ export const getRecords = tool('cern_opendata_get_records', {
   errors: [
     { reason: 'invalid_body_offset', code: JsonRpcErrorCode.ValidationError, severity: 'notice', when: '…', recovery: '…' },
     { reason: 'rate_limited', code: JsonRpcErrorCode.RateLimited, retryable: true, thrownBy: 'service',
-      when: "The portal's 60-a-minute budget is spent: …",
+      when: 'The portal answered 429, a rate limit prevented a timely start, or the wait for a request slot expired. data.retryAfter is set.',
       recovery: 'Wait the retryAfter seconds given in this error …, then call cern_opendata_get_records again with the same arguments.' },
     { reason: 'upstream_unreadable', code: JsonRpcErrorCode.ServiceUnavailable, thrownBy: 'service', when: '…', recovery: '…' },
   ],
