@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.5.3](changelog/0.5.x/0.5.3.md) — 2026-12-28
+
+CMS dataset selections now respect run membership and report integrated luminosity where available. Search NanoAOD branches directly from a record.
+
 ## [0.5.2](changelog/0.5.x/0.5.2.md) — 2026-12-20
 
 Search retries preserve the starting match and can return more results per page.
