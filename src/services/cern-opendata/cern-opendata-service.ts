@@ -10,18 +10,21 @@ import type { Context } from '@cyanheads/mcp-ts-core';
 import { z } from '@cyanheads/mcp-ts-core';
 import {
   internalError,
+  JsonRpcErrorCode,
   McpError,
   rateLimited,
   serviceUnavailable,
   timeout,
 } from '@cyanheads/mcp-ts-core/errors';
 import {
+  BoundedCache,
   createPacer,
   httpErrorFromResponse,
   type Pacer,
   withRetry,
 } from '@cyanheads/mcp-ts-core/utils';
 import { type ClassifiedId, recidAlias } from './identifiers.js';
+import { type LuminosityTable, parseLuminosityTable } from './luminosity-table.js';
 import {
   definedOnly,
   pathSegment,
@@ -52,6 +55,7 @@ import type {
   SearchRejection,
   ValidatedRunList,
 } from './types.js';
+import { parseVariableDictionary, type VariableDictionary } from './variable-dictionary.js';
 
 const MiB = 1024 * 1024;
 
@@ -108,12 +112,10 @@ const ROUTES: Record<
 type Fetched<T> =
   { status: 200; body: T } | { status: 400; rejection: SearchRejection } | { status: 404 };
 
-interface RequestSpec<T> {
+type RequestSpec<T> = {
   /** Called with the status of every response, attempt by attempt. */
   onStatus?: (status: number) => void;
   operation: string;
-  /** Envelope check: the typed body, or `undefined` when the JSON is not the expected shape. */
-  parse: (json: unknown) => T | undefined;
   /** The recid a record GET reads, named in its deadline message. */
   recid?: string;
   route: Route;
@@ -124,7 +126,7 @@ interface RequestSpec<T> {
    */
   tooLarge?: (response: ResponseTooLarge) => Error;
   url: string;
-}
+} & ({ parse: (json: unknown) => T | undefined } | { parseText: (text: string) => T | undefined });
 
 /** A body one attempt is reading: the length the portal declared, if any, and what arrived. */
 interface BodyRead {
@@ -453,7 +455,7 @@ function headOf({ recid, title, availability, availability_details }: RecordHead
  * millisecond figure. A record GET names the record and its portal page,
  * whose pager lists the files the API could not send in time.
  */
-function deadlineMessage(recid: string | undefined): string {
+function deadlineMessage(recid?: string): string {
   const budget = `this call's ${CALL_BUDGET_MS / 1000} s budget`;
   return recid === undefined
     ? `${SERVICE_LABEL} did not answer within ${budget}; call again in a minute.`
@@ -726,6 +728,11 @@ export class CernOpenDataService {
   readonly #heads: TtlLru<RecordHead>;
   /** Hits that resolved lookup inputs, by hit id, reachable from each input's `kind:value`. */
   readonly #hits: HitCache;
+  readonly #certifications: BoundedCache<RunList>;
+  // Leave two of the four portal slots available even if every optional read stalls.
+  readonly #tableSlots = createPacer({ name: 'cern-luminosity', maxConcurrent: 2 });
+  readonly #luminosity: BoundedCache<Fetched<LuminosityTable>>;
+  readonly #dictionaries: BoundedCache<Fetched<VariableDictionary>>;
   /** Counts manifests cached; an index read that saw it change while in flight is not cached. */
   #manifestEpoch = 0;
   readonly #listCacheTtlMs: number;
@@ -754,6 +761,25 @@ export class CernOpenDataService {
       this.#now,
     );
     this.#listCacheTtlMs = options.listCacheTtlMs ?? CACHE_TTL_MS;
+    this.#certifications = new BoundedCache({
+      name: 'cern-certifications',
+      maxBytes: 2 * MiB,
+      ttlMs: CACHE_TTL_MS,
+      now: this.#now,
+    });
+    this.#luminosity = new BoundedCache({
+      name: 'cern-luminosity',
+      maxBytes: 2 * MiB,
+      // A missing table should not use another request on every page of certified runs.
+      ttlMs: ({ status }) => (status === 200 ? CACHE_TTL_MS : RATE_WINDOW_MS),
+      now: this.#now,
+    });
+    this.#dictionaries = new BoundedCache({
+      name: 'cern-variable-dictionaries',
+      maxBytes: 8 * MiB,
+      ttlMs: ({ status }) => (status === 200 ? CACHE_TTL_MS : 0),
+      now: this.#now,
+    });
     this.#pacer = createPacer({
       name: 'cern-opendata',
       limits: [{ requests: 50, perMs: RATE_WINDOW_MS }],
@@ -1106,9 +1132,20 @@ export class CernOpenDataService {
    * A good-run list from `GET /record/{recid}/files/{key}` (2 MiB ceiling),
    * validated as `{ "<run>": [[first, last], …] }`. A 404 for a key the
    * collection listed clears the collection cache and throws
-   * `upstream_unreadable`.
+   * `upstream_unreadable`. Only versioned files can be reused across calls.
    */
-  async getRunList(recid: string, key: string, budget: Budget, ctx: Context): Promise<RunList> {
+  async getRunList(
+    recid: string,
+    key: string,
+    budget: Budget,
+    ctx: Context,
+    version?: string,
+  ): Promise<RunList> {
+    const cacheKey = version && JSON.stringify([recid, key, version]);
+    if (cacheKey) {
+      const cached = this.#certifications.get(cacheKey);
+      if (cached) return cached;
+    }
     const fetched = await this.#request(
       {
         route: 'file',
@@ -1129,13 +1166,133 @@ export class CernOpenDataService {
         { recid, key },
       );
     }
+    if (cacheKey) this.#certifications.set(cacheKey, fetched.body);
     return fetched.body;
+  }
+
+  /** Read a published CMS per-run table, without applying the caller's selection. */
+  getLuminosityTable(
+    recid: string,
+    key: string,
+    budget: Budget,
+    ctx: Context,
+  ): Promise<LuminosityTable> {
+    return this.#metadataFile(
+      this.#luminosity,
+      {
+        route: 'file',
+        operation: 'CernOpenData.getLuminosityTable',
+        url: `${PORTAL_ORIGIN}/record/${encodeURIComponent(recid)}/files/${encodeURIComponent(key)}`,
+        parseText: parseLuminosityTable,
+      },
+      budget,
+      ctx,
+      this.#tableSlots,
+    );
+  }
+
+  /** Only the portal's public EOS subtree serves record dictionaries. */
+  async getVariableDictionary(
+    url: string,
+    budget: Budget,
+    ctx: Context,
+  ): Promise<VariableDictionary> {
+    const prefix = `${PORTAL_ORIGIN}/eos/opendata/`;
+    if (
+      !url.startsWith(prefix) ||
+      url.endsWith('/') ||
+      /[?#\\]|%(?:00|25|2f|5c)/i.test(url) ||
+      new URL(url).href !== url
+    ) {
+      throw upstreamUnreadable(
+        'The variable dictionary must be a file under /eos/opendata/ on the CERN Open Data portal.',
+        { retryable: false },
+      );
+    }
+    return await this.#metadataFile(
+      this.#dictionaries,
+      {
+        route: 'file',
+        operation: 'CernOpenData.getVariableDictionary',
+        url,
+        parse: parseVariableDictionary,
+      },
+      budget,
+      ctx,
+    );
+  }
+
+  /**
+   * A shared download has its own signal and deadline. Each reader leaves at
+   * its original call deadline, and the last departure cancels the download.
+   */
+  async #metadataFile<T extends object>(
+    cache: BoundedCache<Fetched<T>>,
+    spec: RequestSpec<T>,
+    budget: Budget,
+    ctx: Context,
+    slots?: Pacer,
+  ): Promise<T> {
+    ctx.signal.throwIfAborted();
+    const remainingMs = budget.deadlineAt - this.#now();
+    if (remainingMs <= 0) throw timeout(deadlineMessage(), { reason: 'call_budget_exhausted' });
+    const deadline = new AbortController();
+    const timer = setTimeout(
+      () => deadline.abort(timeout(deadlineMessage(), { reason: 'retry_deadline_exceeded' })),
+      remainingMs,
+    );
+    try {
+      const result = await cache.getOrLoad(
+        spec.url,
+        (signal) => {
+          const read = (active: AbortSignal) =>
+            this.#request(spec, this.startBudget(), ctx, active);
+          return slots ? slots.run(read, { signal, maxWaitMs: MAX_QUEUE_WAIT_MS }) : read(signal);
+        },
+        { signal: AbortSignal.any([ctx.signal, deadline.signal]) },
+      );
+      if (result.status !== 200)
+        throw upstreamUnreadable('CERN Open Data could not find the published metadata file.', {
+          status: result.status,
+          retryable: false,
+        });
+      return result.body;
+    } catch (error) {
+      // The portal supplies the file URL. Even a 4xx here says nothing about the caller's arguments.
+      if (
+        ctx.signal.aborted ||
+        !(error instanceof McpError) ||
+        error.code === JsonRpcErrorCode.RequestCancelled ||
+        error.code === JsonRpcErrorCode.RateLimited ||
+        error.data?.reason === 'upstream_unreadable'
+      )
+        throw error;
+      const status = error.data?.status;
+      if (typeof status !== 'number' && error.code !== JsonRpcErrorCode.ServiceUnavailable)
+        throw error;
+      throw upstreamUnreadable(
+        typeof status === 'number'
+          ? `CERN Open Data answered HTTP ${status} for the linked metadata file.`
+          : 'The linked CERN Open Data metadata file could not be read.',
+        {
+          ...(typeof status === 'number' ? { status } : {}),
+          ...(error.data?.retryable === false ? { retryable: false } : {}),
+        },
+        error,
+      );
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /** Dispose the pacer (queued waiters are cancelled) and clear the caches. */
   dispose(): void {
     this.#pacer.dispose();
+    this.#tableSlots.dispose();
+    this.#certifications.clear();
     this.#hits.clear();
+    this.#luminosity.clear();
+    this.#dictionaries.clear();
     this.#manifests.clear();
     this.#recordAliases.clear();
     this.#indexes.clear();
@@ -1152,7 +1309,12 @@ export class CernOpenDataService {
    * cut after some of it arrived, fails with the error that builds instead,
    * unless the caller cancelled.
    */
-  async #request<T>(spec: RequestSpec<T>, budget: Budget, ctx: Context): Promise<Fetched<T>> {
+  async #request<T>(
+    spec: RequestSpec<T>,
+    budget: Budget,
+    ctx: Context,
+    signal = ctx.signal,
+  ): Promise<Fetched<T>> {
     const remainingMs = budget.deadlineAt - this.#now();
     if (remainingMs <= 0) {
       throw timeout(
@@ -1175,7 +1337,7 @@ export class CernOpenDataService {
           baseDelayMs: 1_000,
           maxDelayMs: 10_000,
           deadlineMs: remainingMs,
-          signal: ctx.signal,
+          signal,
           operation: spec.operation,
           context: ctx,
         },
@@ -1192,7 +1354,7 @@ export class CernOpenDataService {
               : error.message;
         throw rateLimited(message, { reason: 'rate_limited', retryAfter }, { cause: error });
       }
-      if (spec.tooLarge && !ctx.signal?.aborted && error instanceof McpError) {
+      if (spec.tooLarge && !signal.aborted && error instanceof McpError) {
         const report = tooLargeReport(error, reading.body, ROUTES[spec.route].limitBytes);
         if (report) throw spec.tooLarge(report);
       }
@@ -1249,7 +1411,10 @@ export class CernOpenDataService {
     try {
       const response = await this.#fetch(spec.url, {
         signal: AbortSignal.any([signal, perAttempt.signal]),
-        headers: { accept: 'application/json', 'user-agent': this.#userAgent },
+        headers: {
+          accept: 'parseText' in spec ? 'text/plain' : 'application/json',
+          'user-agent': this.#userAgent,
+        },
         redirect: 'manual',
       });
       clearTimeout(headersTimer);
@@ -1310,6 +1475,14 @@ export class CernOpenDataService {
     if (status === 200) reading.body = progress;
     const text = await readBounded(response, limitBytes, progress, stall);
     if (status === 400) return { status: 400, rejection: toRejection(text) };
+    if ('parseText' in spec) {
+      const body = spec.parseText(text);
+      if (body === undefined)
+        throw upstreamUnreadable('CERN Open Data returned an unreadable luminosity table.', {
+          retryable: false,
+        });
+      return { status: 200, body };
+    }
 
     let json: unknown;
     try {

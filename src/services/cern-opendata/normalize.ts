@@ -395,6 +395,8 @@ function variablesOf(meta: RawMetadata): RecordVariable[] | undefined {
       ? [
           definedOnly<RecordVariable>({
             variable,
+            tree: undefined,
+            counter: undefined,
             type: str(entry.type),
             unit: str(entry.unit),
             description_html: str(entry.description),
@@ -498,6 +500,8 @@ export function toRecord(
     source_code_repository_url: str(meta.source_code_repository?.url),
     dataset_semantics: datasetSemanticsOf(meta),
     variables: variablesOf(meta),
+    variables_matched: undefined,
+    variables_total: undefined,
     category: categoryOf(meta),
     keywords: strList(meta.keywords),
     magnet_polarity: str(meta.magnet_polarity),
@@ -650,6 +654,7 @@ export function toValidatedRunList(hit: RawHit): ValidatedRunList | undefined {
     recid,
     title: str(meta.title) ?? `CMS list of validated runs ${fileKey}`,
     file_key: fileKey,
+    file_version: str(file?.version_id),
     variant: runListVariant(fileKey),
     stem: runListStem(fileKey),
     run_periods: strList(meta.run_period) ?? [],

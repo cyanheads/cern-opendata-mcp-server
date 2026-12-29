@@ -228,25 +228,24 @@ export const RecordSchema = z
         json_url: z.string().optional().describe('Dataset semantics (JSON).'),
       })
       .optional()
-      .describe(
-        'Portal variable-description pages; inline dictionaries appear in variables instead.',
-      ),
+      .describe('Dictionary links. Use variable_query in cern_opendata_get_records.'),
     variables: z
       .array(
         z
           .object({
-            variable: z.string().describe('Variable or branch name, as the portal states it.'),
-            type: z.string().optional().describe('Data type, such as float or std::vector<float>.'),
-            unit: z.string().optional().describe('Unit, when the record states one.'),
-            description_html: z
-              .string()
-              .optional()
-              .describe('What the variable holds, HTML as the portal sent it.'),
+            variable: z.string().describe('Variable or branch name.'),
+            tree: z.string().optional().describe('ROOT tree.'),
+            counter: z.string().optional().describe('Array length branch.'),
+            type: z.string().optional().describe('Data type.'),
+            unit: z.string().optional().describe('Unit.'),
+            description_html: z.string().optional().describe('Original HTML or branch text.'),
           })
           .describe('One variable.'),
       )
       .optional()
-      .describe('Complete variable dictionary of a derived or event-level dataset.'),
+      .describe('Inline dictionary or variable_query page.'),
+    variables_matched: z.number().optional().describe('Matches before paging.'),
+    variables_total: z.number().optional().describe('Dictionary size before filtering.'),
     category: z
       .object({
         primary: z

@@ -1,7 +1,8 @@
 /**
  * @fileoverview cern_opendata_get_records — resolve the first 20 of up to 1,000
  * identifiers (recid, DOI, CMS dataset path, documentation slug) to full record
- * metadata with license and citation, in one portal search. Ids past the
+ * metadata with license and citation. A variable query can also read the
+ * record's NanoAOD dictionary. Ids past the
  * 20th are deferred unread. `body_offset` reads a long doc body slice by slice.
  * File manifests are left to cern_opendata_list_files; ids that do not resolve
  * come back under `missing`.
@@ -30,13 +31,15 @@ import {
   inlineOrNA,
   inlineSpelling,
   NOT_AVAILABLE,
+  noticeList,
   noticeValue,
   PORTAL_ORIGIN,
   printUrl,
 } from '@/services/cern-opendata/text.js';
 import type { ResponseTooLarge } from '@/services/cern-opendata/types.js';
-import { composeNotice } from '../enrichment.js';
-import { blankAsUnset, requiredListInput } from '../inputs.js';
+import type { VariableDictionary } from '@/services/cern-opendata/variable-dictionary.js';
+import { applyLimit, composeNotice } from '../enrichment.js';
+import { blankAsUnset, limitInput, requiredListInput } from '../inputs.js';
 import { renderCrossSection, renderMethodologySteps } from '../render-production-metadata.js';
 
 const INTERPRETED_AS = ['recid', 'doi', 'cms_dataset_path', 'doc_slug', 'unrecognized'] as const;
@@ -48,6 +51,7 @@ const idsCeiling = () =>
 
 /** The ids one call looks up; the rest are deferred unread (Decision 56). */
 const LOOKUP_CAP = 20;
+const VARIABLE_CAP = 2_000;
 
 const oversizedIdsDeferred = createCounter(
   'mcp.input.ids_deferred',
@@ -102,24 +106,74 @@ function physicsFacts(record: RecordOut): string[] {
   return lines;
 }
 
-/** The variable dictionary as a table; Type and Unit columns only when some entry carries them. */
+/** Project a page onto the fresh record, keeping cached rows private. */
+function pageVariables(
+  record: RecordOut,
+  dictionary: VariableDictionary,
+  query: string,
+  offset: number,
+  limit: number,
+): { notice?: string; next_offset?: number } {
+  const needle = query.toLowerCase();
+  const { variables, groups } = dictionary;
+  const matches =
+    needle === '*'
+      ? variables
+      : variables.filter(({ variable, description_html, tree }) => {
+          if (variable.toLowerCase().includes(needle)) return true;
+          if (!description_html) return false;
+          const text = tree ? description_html : htmlToText(description_html);
+          return text.toLowerCase().includes(needle);
+        });
+  record.variables_total = variables.length;
+  record.variables_matched = matches.length;
+  record.variables = matches.slice(offset, offset + limit).map((row) => ({ ...row }));
+  if (!matches.length) {
+    const hints = groups.map(({ tree, names }) => `${noticeValue(tree)}: ${noticeList(names)}`);
+    return {
+      notice: [
+        `No variables matched "${noticeValue(query)}". Try a shorter variable_query or "*" for all variables.`,
+        ...hints,
+      ].join(' '),
+    };
+  }
+  if (offset >= matches.length)
+    return {
+      notice: `variable_offset ${offset} is past the last match. Restart with variable_offset 0.`,
+    };
+  const next = offset + record.variables.length;
+  if (next < matches.length)
+    return {
+      next_offset: next,
+      notice: `Call cern_opendata_get_records with the same id and variable_query and variable_offset ${next} to continue.`,
+    };
+  return {};
+}
+
+/** Only include optional columns populated on this page. */
 function variablesTable(variables: NonNullable<RecordOut['variables']>): string {
+  const withTree = variables.some((variable) => variable.tree !== undefined);
+  const withCounter = variables.some((variable) => variable.counter !== undefined);
   const withType = variables.some((variable) => variable.type !== undefined);
   const withUnit = variables.some((variable) => variable.unit !== undefined);
   const columns = [
     'Variable',
+    ...(withTree ? ['Tree'] : []),
     ...(withType ? ['Type'] : []),
+    ...(withCounter ? ['Counter'] : []),
     ...(withUnit ? ['Unit'] : []),
     'Description',
   ];
   const rows = variables.map((variable) => {
     const cells = [
       inline(variable.variable),
+      ...(withTree ? [inlineOrNA(variable.tree)] : []),
       ...(withType ? [inlineOrNA(variable.type)] : []),
+      ...(withCounter ? [inlineOrNA(variable.counter)] : []),
       ...(withUnit ? [inlineOrNA(variable.unit)] : []),
       variable.description_html === undefined
         ? NOT_AVAILABLE
-        : inline(htmlToText(variable.description_html)),
+        : inline(variable.tree ? variable.description_html : htmlToText(variable.description_html)),
     ];
     return `| ${cells.join(' | ')} |`;
   });
@@ -242,7 +296,15 @@ function renderRecord(record: RecordOut): string {
       lines.push('', `### ${heading}`, fenceHtml(html));
     }
   }
-  if (record.variables) lines.push('', '### Variables', variablesTable(record.variables));
+  if (record.variables) {
+    lines.push('', '### Variables');
+    if (record.variables_matched !== undefined)
+      lines.push(
+        `${record.variables_matched} matched of ${record.variables_total}, ${record.variables.length} shown.`,
+        '',
+      );
+    if (record.variables.length) lines.push(variablesTable(record.variables));
+  }
   if (record.short_description) {
     lines.push('', '### Short description', fence(record.short_description));
   }
@@ -363,7 +425,7 @@ function tooLargeFailure(
 export const getRecords = tool('cern_opendata_get_records', {
   title: 'Get CERN Open Data Records',
   description:
-    'Fetch full metadata, license and citation for up to 20 records by recid, DOI, CMS dataset path or documentation slug. Includes production steps and cross sections when published. Set include_scripts to true for inline production configurations. Documentation and news bodies come in slices of up to 30,000 characters; continue with body_offset and one id. All resolved records are returned. Pass ids beyond the first 20 back from deferred for the next lookup. Use cern_opendata_list_files for file lists. Unresolved ids return under missing with guidance.',
+    'Fetch full metadata, license and citation for up to 20 records by recid, DOI, CMS dataset path or documentation slug. Includes production steps and cross sections when published. Set include_scripts to true for inline production configurations. Search inline variables or NanoAOD branches with variable_query and one id. Documentation and news bodies come in slices of up to 30,000 characters; continue with body_offset and one id. All resolved records are returned. Pass ids beyond the first 20 back from deferred for the next lookup. Use cern_opendata_list_files for file lists. Unresolved ids return under missing with guidance.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     ids: requiredListInput(
@@ -372,7 +434,7 @@ export const getRecords = tool('cern_opendata_get_records', {
         .string()
         .max(500)
         .describe(
-          'One identifier: a recid (6004 or atlas-160006, recid:6004 or a portal record URL), a DOI (10.7483/OPENDATA.CMS.YLIC.86ZZ, doi:… or a doi.org URL), a CMS dataset path (/DoubleMuParked/Run2012B-22Jan2013-v1/AOD, with optional leading slash) or a documentation slug (cms-guide-docker or its portal URL).',
+          'One identifier: a recid (6004 or atlas-160006, recid:6004 or a portal record URL), a DOI (10.7483/OPENDATA.CMS.YLIC.86ZZ, doi:… or a doi.org URL), a CMS dataset path (/DoubleMuParked/Run2012B-22Jan2013-v1/AOD, with optional leading slash) or a documentation slug (cms-guide-docker or its portal URL). Typographic dashes normalize for lookup only.',
         ),
       'At least one identifier is required (a recid, DOI, CMS dataset path or documentation slug); cern_opendata_search_records finds them.',
     ).meta({
@@ -386,24 +448,27 @@ export const getRecords = tool('cern_opendata_get_records', {
     include_scripts: blankAsUnset(z.boolean().default(false)).describe(
       'Include verbatim inline production scripts and generator fragments.',
     ),
+    variable_query: blankAsUnset(z.string().trim().optional()).describe(
+      'With one id, match a substring of a variable name or description ignoring case, or "*" for all. Omit to return inline dictionaries whole without fetching linked files.',
+    ),
+    variable_limit: limitInput(50, VARIABLE_CAP, 'Matches per variable_query page'),
+    variable_offset: blankAsUnset(z.number().int().min(0).default(0)).describe(
+      'Matches to skip with variable_query. Follow the next offset in notice.',
+    ),
   }),
   output: z.object({
-    records: z
-      .array(RecordSchema)
-      .describe('Resolved records, in the order of their first matching input.'),
+    records: z.array(RecordSchema).describe('Records in first-match order.'),
     missing: z
       .array(
         z
           .object({
             input: z.string().describe('The identifier as given.'),
-            interpreted_as: z
-              .enum(INTERPRETED_AS)
-              .describe('The identifier form it was read as; unrecognized when no form fits.'),
-            guidance: z.string().describe('Why it did not resolve and how to find the record.'),
+            interpreted_as: z.enum(INTERPRETED_AS).describe('Detected identifier form.'),
+            guidance: z.string().describe('Failure reason and next step.'),
           })
           .describe('One identifier that did not resolve.'),
       )
-      .describe('Identifiers that resolved to no record; empty when every id resolved.'),
+      .describe('Unresolved identifiers.'),
     deferred: z
       .array(z.string().describe('One input, as given.'))
       .describe(
@@ -411,12 +476,11 @@ export const getRecords = tool('cern_opendata_get_records', {
       ),
   }),
   enrichment: {
+    next_offset: z.number().optional().describe('Next variable_offset when more matches remain.'),
     notice: z
       .string()
       .optional()
-      .describe(
-        'Continuation calls for cut documentation bodies or ids past the first 20 left unread; absent when none.',
-      ),
+      .describe('Body, variable and deferred-id continuations, variable limits and empty results.'),
   },
   errors: [
     {
@@ -439,9 +503,9 @@ export const getRecords = tool('cern_opendata_get_records', {
     {
       reason: 'upstream_unreadable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'The portal answered with a body the server could not read: not JSON, missing the expected envelope, or a 400 answer over the byte ceiling (then data.retryable is false); records over the ceiling are response_too_large. Also raised when a search answers 404.',
+      when: 'The portal returned unreadable JSON, a missing envelope or an oversized 400, or the linked dictionary was unsafe or unreadable. Oversized record searches are response_too_large. Also raised when a search answers 404.',
       recovery:
-        'Call cern_opendata_get_records again in a minute; if it repeats, the portal is serving an error page or an oversized response, so read the same data on https://opendata.cern.ch instead.',
+        'Call cern_opendata_get_records again in a minute or omit variable_query for metadata only. If the failure persists, inspect the record on https://opendata.cern.ch.',
       thrownBy: 'service',
     },
     {
@@ -451,6 +515,13 @@ export const getRecords = tool('cern_opendata_get_records', {
       recovery:
         'Call cern_opendata_get_records again with at most suggested_ids identifiers per call, as given in this error; with one identifier, read that record on https://opendata.cern.ch instead.',
       retryable: false,
+    },
+    {
+      reason: 'invalid_variable_query',
+      code: JsonRpcErrorCode.ValidationError,
+      severity: 'notice',
+      when: 'More than one id accompanies variable_query.',
+      recovery: 'Call cern_opendata_get_records with one id or omit variable_query.',
     },
   ],
 
@@ -463,19 +534,19 @@ export const getRecords = tool('cern_opendata_get_records', {
         { body_offset: offset, ids: input.ids.length },
       );
     }
+    if (input.variable_query && input.ids.length > 1)
+      throw ctx.fail('invalid_variable_query', 'variable_query requires exactly one id.', {
+        ids: input.ids.length,
+      });
     const lookedUp = input.ids.slice(0, LOOKUP_CAP);
     const unread = input.ids.slice(LOOKUP_CAP);
     const classified = lookedUp.map(classifyIdentifier);
     const service = getCernOpenDataService();
-    const { matches, missing } = await service.lookup(
-      classified,
-      service.startBudget(),
-      ctx,
-      (response, ids) => {
-        const { message, data } = tooLargeFailure(response, ids);
-        return ctx.fail('response_too_large', message, data, { cause: response.error });
-      },
-    );
+    const budget = service.startBudget();
+    const { matches, missing } = await service.lookup(classified, budget, ctx, (response, ids) => {
+      const { message, data } = tooLargeFailure(response, ids);
+      return ctx.fail('response_too_large', message, data, { cause: response.error });
+    });
     const resolved = matches.map((match) =>
       toRecord(match.hit, match.matchedInputs, offset, input.include_scripts),
     );
@@ -504,7 +575,38 @@ export const getRecords = tool('cern_opendata_get_records', {
       interpreted_as: id.kind,
       guidance: missingGuidance(id),
     }));
-    const notice = responseNotice(resolved, unread.length);
+    const notices = [responseNotice(resolved, unread.length)];
+    if (input.variable_query && only) {
+      const { limit, fragment } = applyLimit(
+        ctx,
+        'cern_opendata_get_records',
+        input.variable_limit,
+        VARIABLE_CAP,
+        false,
+        'variable_limit',
+      );
+      const url = only.dataset_semantics?.json_url;
+      const dictionary = only.variables
+        ? { variables: only.variables, groups: [] }
+        : url
+          ? await service.getVariableDictionary(url, budget, ctx)
+          : undefined;
+      notices.push(fragment);
+      if (dictionary) {
+        const page = pageVariables(
+          only,
+          dictionary,
+          input.variable_query,
+          input.variable_offset,
+          limit,
+        );
+        if (page.next_offset !== undefined) ctx.enrich({ next_offset: page.next_offset });
+        notices.push(page.notice);
+      } else {
+        notices.push('This record has no inline or linked JSON variable dictionary.');
+      }
+    }
+    const notice = composeNotice(notices);
     if (notice) ctx.enrich.notice(notice);
 
     if (input.ids.length > STRICT_IDS_CEILING) {

@@ -58,14 +58,15 @@ export function applyLimit(
   requested: number,
   max: number,
   paged = false,
+  field = 'limit',
 ): { fragment: string | undefined; limit: number } {
   if (requested <= max) return { limit: requested, fragment: undefined };
-  ctx.log.info('Count input clamped', { field: 'limit', requested, applied: max });
-  countClamped.add(1, { [ATTR_MCP_TOOL_NAME]: tool, 'mcp.input.field': 'limit' });
+  ctx.log.info('Count input clamped', { field, requested, applied: max });
+  countClamped.add(1, { [ATTR_MCP_TOOL_NAME]: tool, 'mcp.input.field': field });
   const pages = paged ? `, and page numbers count pages of ${max}` : '';
   return {
     limit: max,
-    fragment: `limit ${requested} is above this tool's maximum of ${max}, so ${max} was applied${pages}.`,
+    fragment: `${field} ${requested} is above this tool's maximum of ${max}, so ${max} was applied${pages}.`,
   };
 }
 

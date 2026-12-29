@@ -5,8 +5,22 @@
  * @module tests/tools/enrichment.test
  */
 
+import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it } from 'vitest';
-import { smallerPage } from '@/mcp-server/tools/enrichment.js';
+import { applyLimit, smallerPage } from '@/mcp-server/tools/enrichment.js';
+
+it('reports the count field that was clamped', () => {
+  const ctx = createMockContext();
+  expect(applyLimit(ctx, 'cern_opendata_get_records', 2001, 2000, false, 'variable_limit')).toEqual(
+    {
+      limit: 2000,
+      fragment: "variable_limit 2001 is above this tool's maximum of 2000, so 2000 was applied.",
+    },
+  );
+  expect(applyLimit(ctx, 'cern_opendata_search_records', 1001, 1000, true).fragment).toMatch(
+    /^limit 1001 .*page numbers count pages of 1000\.$/,
+  );
+});
 
 describe('smallerPage', () => {
   it.each([

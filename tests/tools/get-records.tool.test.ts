@@ -71,7 +71,7 @@ import {
 
 type Output = Awaited<ReturnType<typeof getRecords.handler>>;
 type Record_ = Output['records'][number];
-type Result = Output & { notice?: string };
+type Result = Output & { notice?: string; next_offset?: number };
 
 const DOI = '10.7483/OPENDATA.CMS.YLIC.86ZZ';
 const PATH = '/DoubleMuParked/Run2012B-22Jan2013-v1/AOD';
@@ -108,12 +108,13 @@ describe('cern_opendata_get_records registration', () => {
     });
   });
 
-  it('declares the two shared service errors, invalid_body_offset and response_too_large, naming the tool in each recovery', () => {
+  it('declares the shared service errors, input errors and response_too_large, naming the tool in each recovery', () => {
     expect(getRecords.errors?.map((entry) => entry.reason)).toEqual([
       'invalid_body_offset',
       'rate_limited',
       'upstream_unreadable',
       'response_too_large',
+      'invalid_variable_query',
     ]);
     expect(getRecords.errors?.[0]).toMatchObject({
       code: JsonRpcErrorCode.ValidationError,
@@ -134,6 +135,10 @@ describe('cern_opendata_get_records registration', () => {
       retryable: false,
     });
     expect(getRecords.errors?.[3]).not.toHaveProperty('thrownBy');
+    expect(getRecords.errors?.[4]).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      severity: 'notice',
+    });
     for (const entry of getRecords.errors ?? []) {
       expect(entry.recovery).toContain('cern_opendata_get_records');
     }
@@ -1373,6 +1378,281 @@ describe('cern_opendata_get_records table abstracts', () => {
 });
 
 describe('cern_opendata_get_records variables, category, pile-up and LHCb fields', () => {
+  it('reads matching branches from all trees of the linked dictionary', async () => {
+    const { http } = installService([
+      searchRoute(() => jsonResponse(searchBody([richDatasetHit]))),
+      portalRoute('/eos/opendata/cms/semantics/rich.json', () =>
+        jsonResponse({
+          trees: {
+            Events: {
+              branches: {
+                run: { name: 'run', counter: '' },
+                mu: { name: 'mu', doc: 'deltaBeta corrections', counter: 'nMuon', kind: 'Float_t' },
+              },
+              branchgroups: { Muon: { kind: 'Collection' }, run: { kind: 'Variable' } },
+            },
+            Runs: { branches: { run: { name: 'run' } }, branchgroups: { run: {} } },
+          },
+        }),
+      ),
+    ]);
+    const query = (variable_query: string, variable_offset = 0) =>
+      runToolContract(getRecords, {
+        ids: ['9001'],
+        variable_query,
+        variable_offset,
+        variable_limit: 1,
+      });
+    const first = await query(' RUN ');
+    expect(success(first).records[0]).toMatchObject({
+      variables: [{ variable: 'run', tree: 'Events' }],
+      variables_matched: 2,
+      variables_total: 3,
+    });
+    expect(success(first).records[0]?.variables?.[0]).not.toHaveProperty('counter');
+    expect(textOf(first)).toContain('| run | Events |');
+    expect(textOf(first)).toContain('2 matched of 3');
+    expect(success(first).next_offset).toBe(1);
+    expect(success(first).notice).toContain('variable_offset 1');
+    expect(textOf(first, 1)).toContain('variable_offset 1');
+    const last = await query('run', 1);
+    expect(success(last).records[0]?.variables).toEqual([{ variable: 'run', tree: 'Runs' }]);
+    expect(success(last).notice).toBeUndefined();
+    expect(success(last)).not.toHaveProperty('next_offset');
+    const past = await query('run', 2);
+    expect(success(past).records[0]?.variables).toEqual([]);
+    expect(success(past).notice).toContain('variable_offset 0');
+    const desc = await query('DELTABETA');
+    expect(success(desc).records[0]?.variables).toEqual([
+      {
+        variable: 'mu',
+        tree: 'Events',
+        description_html: 'deltaBeta corrections',
+        counter: 'nMuon',
+        type: 'Float_t',
+      },
+    ]);
+    expect(textOf(desc)).toContain('| mu | Events | Float_t | nMuon | deltaBeta corrections |');
+    const miss = await query('not-present');
+    expect(success(miss).records[0]).toMatchObject({
+      variables: [],
+      variables_matched: 0,
+      variables_total: 3,
+    });
+    for (const surface of [success(miss).notice, textOf(miss, 1)]) {
+      expect(surface).toContain('Events: Muon, run');
+      expect(surface).toContain('Runs: run');
+    }
+    expect(http.calls).toHaveLength(2);
+  });
+
+  it('keeps inline dictionaries complete unless queried and gives them precedence over links', async () => {
+    const { http } = servePool([
+      hit(9001, {
+        recid: '9001',
+        dataset_semantics_files: { json: '/eos/opendata/cms/semantics/rich.json' },
+        dataset_semantics: [
+          { variable: 'pt', description: '<b>Transverse</b> momentum', unit: 'GeV' },
+          { variable: 'eta' },
+        ],
+      }),
+    ]);
+    const result = await runToolContract(getRecords, {
+      ids: ['9001'],
+      variable_query: 'TRANSVERSE momentum',
+    });
+    expect(success(result).records[0]).toMatchObject({
+      variables_total: 2,
+      variables_matched: 1,
+      variables: [{ variable: 'pt', unit: 'GeV', description_html: '<b>Transverse</b> momentum' }],
+    });
+    expect(textOf(result)).toContain('| pt | GeV | Transverse momentum |');
+    const full = await runToolContract(getRecords, {
+      ids: ['9001'],
+      variable_query: ' ',
+      variable_limit: 1,
+      variable_offset: 8,
+    });
+    expect(success(full).records[0]?.variables).toHaveLength(2);
+    expect(success(full).records[0]).not.toHaveProperty('variables_total');
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it('returns inline variables beside JSON links without following them', async () => {
+    const { http } = servePool([
+      hit(9001, {
+        recid: '9001',
+        dataset_semantics_files: { json: '/eos/opendata/cms/semantics/rich.json' },
+        dataset_semantics: [{ variable: 'pt' }, { variable: 'eta' }],
+      }),
+    ]);
+    const result = await run('9001');
+    expect(success(result).records[0]).toMatchObject({
+      dataset_semantics: {
+        json_url: 'https://opendata.cern.ch/eos/opendata/cms/semantics/rich.json',
+      },
+      variables: [{ variable: 'pt' }, { variable: 'eta' }],
+    });
+    expect(textOf(result)).toContain('| eta |');
+    expect(http.calls).toHaveLength(1);
+  });
+
+  it('uses the default page, clamps large requests and resumes at the first unseen match', async () => {
+    servePool([
+      hit(1500, {
+        recid: '1500',
+        dataset_semantics: Array.from({ length: 2001 }, (_, index) => ({ variable: `v${index}` })),
+      }),
+    ]);
+    const args = { ids: ['1500'], variable_query: '*' };
+    const first = await runToolContract(getRecords, args);
+    expect(success(first).records[0]?.variables).toHaveLength(50);
+    expect(success(first).notice).toContain('variable_offset 50');
+    const big = await runToolContract(getRecords, { ...args, variable_limit: 2001 });
+    expect(success(big).records[0]?.variables).toHaveLength(2000);
+    for (const surface of [success(big).notice, textOf(big, 1)]) {
+      expect(surface).toContain('variable_limit 2001');
+      expect(surface).toContain('variable_offset 2000');
+    }
+    const last = await runToolContract(getRecords, {
+      ...args,
+      variable_limit: 2000,
+      variable_offset: 2000,
+    });
+    expect(success(last).records[0]?.variables).toEqual([{ variable: 'v2000' }]);
+    expect(success(last).notice).toBeUndefined();
+  });
+
+  it('distinguishes missing ids, absent dictionaries and empty matches', async () => {
+    servePool([collisionDatasetHit, unitsHit84000, variablesHit12220]);
+    const find = (id: string, variable_query: string) =>
+      runToolContract(getRecords, { ids: [id], variable_query });
+    const missing = success(await find('99999', '*'));
+    expect(missing.missing[0]?.input).toBe('99999');
+    expect(missing.notice).toBeUndefined();
+    const absent = await find('6004', '*');
+    expect(success(absent).records[0]).not.toHaveProperty('variables');
+    expect(textOf(absent, 1)).toContain('no inline or linked JSON variable dictionary');
+    const miss = await find('84000', 'missing-name');
+    expect(success(miss).records[0]).toMatchObject({
+      variables: [],
+      variables_matched: 0,
+      variables_total: 21,
+    });
+    expect(textOf(miss, 1)).toContain('No variables matched');
+    expect(success(await find('84000', 'rp_*_valid')).records[0]?.variables?.[0]?.variable).toBe(
+      'track_rp_*_valid',
+    );
+    expect(
+      success(await find('12220', 'global x position of the RecHit')).records[0]?.variables?.[0]
+        ?.variable,
+    ).toBe('hit_global_x');
+  });
+
+  it('composes dictionary and documentation continuations', async () => {
+    const doc = docHitWithBody('page', 40000);
+    servePool([
+      hit('page', { ...doc.metadata, dataset_semantics: [{ variable: 'a' }, { variable: 'b' }] }),
+    ]);
+    const result = await runToolContract(getRecords, {
+      ids: ['page'],
+      body_offset: 1,
+      include_scripts: true,
+      variable_query: '*',
+      variable_limit: 1,
+    });
+    for (const surface of [success(result).notice, textOf(result, 1)]) {
+      expect(surface).toContain('body_offset 30001');
+      expect(surface).toContain('variable_offset 1');
+    }
+  });
+
+  it('rejects mixed ids and invalid variable paging before lookup', async () => {
+    const { http } = servePool([]);
+    const mixed = await runToolContract(getRecords, { ids: ['123', '456'], variable_query: '*' });
+    expect(errorOf(mixed).data).toMatchObject({
+      reason: 'invalid_variable_query',
+      recovery: { hint: expect.stringContaining('one id') },
+    });
+    expect(textOf(mixed)).toContain('one id or omit variable_query');
+    for (const args of [
+      { variable_offset: -1 },
+      { variable_offset: 0.5 },
+      { variable_limit: 0 },
+      { variable_limit: 1.5 },
+    ]) {
+      const invalid = await runToolContract(getRecords, {
+        ids: ['123'],
+        variable_query: '*',
+        ...args,
+      });
+      expect(errorOf(invalid).data?.reason).toBe('invalid_arguments');
+    }
+    expect(http.calls).toHaveLength(0);
+  });
+
+  it('enforces variable_limit in strict mode', async () => {
+    vi.stubEnv('CERN_OPENDATA_CLAMP_LIMITS', 'false');
+    vi.resetModules();
+    try {
+      const { getRecords: strict } = await import(
+        '@/mcp-server/tools/definitions/get-records.tool.js'
+      );
+      const args = { ids: ['123'], variable_query: '*', variable_limit: 2000 };
+      expect(strict.input.safeParse(args).success).toBe(true);
+      const result = await runToolContract(strict, { ...args, variable_limit: 2001 });
+      expect(errorOf(result).data).toMatchObject({
+        reason: 'invalid_arguments',
+        issues: [{ maximum: 2000, path: ['variable_limit'] }],
+      });
+    } finally {
+      vi.unstubAllEnvs();
+      vi.resetModules();
+    }
+  });
+
+  it.each([302, 400, 401, 403, 404, 408, 410, 422, 425, 429, 500, 501, 503, 504])(
+    'keeps the resolved record distinct from HTTP %i on its dictionary file',
+    async (status) => {
+      vi.useFakeTimers();
+      const { http } = installService([
+        searchRoute(() => jsonResponse(searchBody([richDatasetHit]))),
+        portalRoute(
+          '/eos/opendata/cms/semantics/rich.json',
+          () => new Response('file unavailable', { status }),
+        ),
+      ]);
+      const outcome = await settle(() =>
+        runToolContract(getRecords, { ids: ['9001'], variable_query: '*' }),
+      );
+      if (!outcome.ok) throw outcome.error;
+      const error = errorOf(outcome.value);
+      if (status === 429) {
+        expect(error.data).toMatchObject({ reason: 'rate_limited', retryAfter: 60 });
+      } else {
+        expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+        expect(error.data).toMatchObject({ reason: 'upstream_unreadable', status });
+        expect(textOf(outcome.value)).toContain('omit variable_query');
+      }
+      expect(http.calls).toHaveLength([408, 425, 500, 503, 504].includes(status) ? 4 : 2);
+      expect(success(await run(['9001'])).records[0]?.recid).toBe('9001');
+    },
+  );
+
+  it('reports unreadable dictionaries instead of an empty match', async () => {
+    vi.useFakeTimers();
+    installService([
+      searchRoute(() => jsonResponse(searchBody([richDatasetHit]))),
+      portalRoute('/eos/opendata/cms/semantics/rich.json', () => jsonResponse({ trees: {} })),
+    ]);
+    const outcome = await settle(() =>
+      runToolContract(getRecords, { ids: ['9001'], variable_query: '*' }),
+    );
+    if (!outcome.ok) throw outcome.error;
+    expect(errorOf(outcome.value).data).toMatchObject({ reason: 'upstream_unreadable' });
+    expect(textOf(outcome.value)).toContain('omit variable_query');
+  });
+
   async function recordText(pool: readonly RawHit[], ids: string | string[]) {
     servePool(pool);
     const result = await run(ids);

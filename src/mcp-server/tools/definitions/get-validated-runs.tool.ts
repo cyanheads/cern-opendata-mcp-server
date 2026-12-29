@@ -34,6 +34,8 @@ import type {
   RunListVariant,
   ValidatedRunList,
 } from '@/services/cern-opendata/types.js';
+import { normalizeDashes } from '@/services/cern-opendata/typography.js';
+import { cmsLuminosity, LuminositySchema } from '../cms-luminosity.js';
 import {
   applyLimit,
   composeNotice,
@@ -52,7 +54,9 @@ const OTHER_VARIANT: Record<RunListVariant, RunListVariant> = {
 };
 
 function periodKey(period: string): string {
-  return period.toLowerCase().replace(/[\s_-]+/g, '');
+  return normalizeDashes(period)
+    .toLowerCase()
+    .replace(/[\s_-]+/g, '');
 }
 
 /** Return the collection spelling, including the optional Run prefix when present. */
@@ -64,14 +68,19 @@ function periodIn(list: ValidatedRunList, period: string): string | undefined {
   });
 }
 
-/** The lowest and highest run a dataset's `run_numbers` lists, reading only all-digit entries. */
-function runRangeOf(runNumbers: unknown): { first: number; last: number } | undefined {
-  const runs = (strList(runNumbers) ?? []).filter((run) => /^\d+$/.test(run)).map(Number);
-  if (runs.length === 0) return undefined;
-  return {
-    first: runs.reduce((a, b) => Math.min(a, b)),
-    last: runs.reduce((a, b) => Math.max(a, b)),
-  };
+/** Inside this span a run must be both listed and certified. */
+function datasetRuns(runNumbers: unknown) {
+  const members = new Set<number>();
+  let first = Infinity;
+  let last = -Infinity;
+  for (const value of strList(runNumbers) ?? []) {
+    if (!/^\d+$/.test(value)) continue;
+    const run = Number(value);
+    members.add(run);
+    first = Math.min(first, run);
+    last = Math.max(last, run);
+  }
+  return members.size ? { members, first, last } : undefined;
 }
 
 /**
@@ -81,12 +90,11 @@ function runRangeOf(runNumbers: unknown): { first: number; last: number } | unde
  * or the call without bounds when the two do not overlap.
  */
 function outsideDatasetRange(
-  inRange: readonly { run: number }[],
+  { outside, total }: { outside: number; total: number },
   range: { first: number; last: number },
   bounds: { max: number | undefined; min: number | undefined },
   recid: string,
 ): string | undefined {
-  const outside = inRange.filter((run) => run.run < range.first || run.run > range.last).length;
   if (outside === 0) return undefined;
   const lo = Math.max(bounds.min ?? range.first, range.first);
   const hi = Math.min(bounds.max ?? range.last, range.last);
@@ -94,7 +102,7 @@ function outsideDatasetRange(
     lo <= hi
       ? `Set run_min to ${lo} and run_max to ${hi} to keep to the dataset.`
       : `Call cern_opendata_get_validated_runs with recid ${recid} and no run bounds for the dataset's runs.`;
-  return `${outside} of ${inRange.length} runs ${outside === 1 ? 'is' : 'are'} outside ${range.first}–${range.last}, the first and last run record ${recid} lists. ${advice}`;
+  return `${outside} of ${total} runs ${outside === 1 ? 'is' : 'are'} outside ${range.first}–${range.last}, the first and last run record ${recid} lists. ${advice}`;
 }
 
 /** Whether the list covers a period outside the supplied periods. */
@@ -298,18 +306,17 @@ const GetValidatedRunsOutput = z.object({
     .describe('Run filter range; absent when unbounded.'),
   selection: z
     .object({
-      run_count: z.number().describe('Runs inside run_bounds.'),
+      run_count: z.number().describe('Selected runs inside run_bounds.'),
       lumi_section_count: z.number().describe('Luminosity sections in those runs.'),
-      first_run: z.number().optional().describe('Lowest run inside run_bounds.'),
-      last_run: z.number().optional().describe('Highest run inside run_bounds.'),
+      first_run: z.number().optional().describe('Lowest selected run.'),
+      last_run: z.number().optional().describe('Highest selected run.'),
     })
     .optional()
-    .describe('Every run inside run_bounds, before limit; present exactly when run_bounds is.'),
+    .describe('Retained runs before limit, present with run_bounds.'),
+  luminosity: LuminositySchema.optional(),
   runs: z
     .array(RunSchema)
-    .describe(
-      'Certified runs ascending within run_bounds, capped at limit; empty unless one list was selected.',
-    ),
+    .describe('Selected runs ascending, capped at limit. Empty without a unique list.'),
 });
 
 type GetValidatedRunsOut = z.infer<typeof GetValidatedRunsOutput>;
@@ -353,7 +360,7 @@ function toSelected(list: ValidatedRunList): z.infer<typeof SelectedListSchema> 
 export const getValidatedRuns = tool('cern_opendata_get_validated_runs', {
   title: 'Get CMS Validated Runs',
   description:
-    'Get a CMS validated-run (good-run) list, which certifies the luminosity sections that are good for physics in each run. Select it by a CMS collision dataset recid, a validated-run list recid, or a run period such as Run2012B (give exactly one of recid and run_period). A run period can select a list covering several periods. Use run_min and run_max to filter its runs. A dataset recid with neither set defaults the range to the first and last run the dataset lists. Choose the full validation or the muons-only variant. Returns the runs with their luminosity-section ranges and the list file download URL. CMS only.',
+    'Get certified CMS runs, their good luminosity sections, integrated luminosity where published and the list download URL. Give a collision dataset or list recid, or a run_period such as Run2012B. A list may span several periods. Within a dataset’s first and last listed runs, only listed runs qualify, even with explicit bounds. Choose full or muons-only validation.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     recid: blankAsUnset(recidInput().optional()).describe(
@@ -365,7 +372,7 @@ export const getValidatedRuns = tool('cern_opendata_get_validated_runs', {
         z.string().max(40).optional(),
       ),
     ).describe(
-      'Select certification lists covering a CMS run period. Matching ignores case, whitespace, hyphens and underscores. Run 2012B and 2012B both match Run2012B. A list may cover additional periods. Set run_min and run_max to filter the returned runs. Give this or recid. cern_opendata_list_reference with topic run_periods lists the periods.',
+      'CMS run period. Matching ignores case, whitespace, hyphens, dashes, minus signs and underscores. Run 2012B and 2012B both match Run2012B. Give this or recid. cern_opendata_list_reference with topic run_periods lists the periods.',
     ),
     variant: blankAsUnset(z.enum(['full', 'muons_only']).optional()).describe(
       'full (every detector certified) or muons_only (certified for muon physics). Omitted: a list recid is used as named; a dataset recid or run_period selects full.',
@@ -379,7 +386,7 @@ export const getValidatedRuns = tool('cern_opendata_get_validated_runs', {
     limit: limitInput(200, MAX_LIMIT, 'Runs to return'),
   }),
   output: GetValidatedRunsOutput,
-  enrichment: listEnrichment('Runs in the selected list inside run_bounds.'),
+  enrichment: listEnrichment('Runs after bounds and dataset filtering.'),
   errors: [
     {
       reason: 'missing_selector',
@@ -478,7 +485,7 @@ export const getValidatedRuns = tool('cern_opendata_get_validated_runs', {
     let candidates: ValidatedRunList[];
     let selector: string;
     let dataset: DatasetOut | undefined;
-    let datasetRange: ReturnType<typeof runRangeOf>;
+    let datasetRange: ReturnType<typeof datasetRuns>;
 
     if (selection.kind === 'run_period') {
       const { runPeriod } = selection;
@@ -538,7 +545,7 @@ export const getValidatedRuns = tool('cern_opendata_get_validated_runs', {
           title: str(meta.title),
           run_period: strList(meta.run_period),
         });
-        datasetRange = runRangeOf(meta.run_numbers);
+        datasetRange = datasetRuns(meta.run_numbers);
         const linkedRecids = new Set(
           [...(meta.abstract?.links ?? []), ...(meta.note?.links ?? [])].flatMap(
             (link) => str(link?.recid) ?? [],
@@ -587,12 +594,19 @@ export const getValidatedRuns = tool('cern_opendata_get_validated_runs', {
         summary: undefined,
         run_bounds: undefined,
         selection: undefined,
+        luminosity: undefined,
         runs: [],
       });
     }
 
     const allRuns = toRuns(
-      await service.getRunList(selected.recid, selected.file_key, budget, ctx),
+      await service.getRunList(
+        selected.recid,
+        selected.file_key,
+        budget,
+        ctx,
+        selected.file_version,
+      ),
     );
     const firstRun = allRuns[0]?.run;
     const lastRun = allRuns.at(-1)?.run;
@@ -600,11 +614,20 @@ export const getValidatedRuns = tool('cern_opendata_get_validated_runs', {
     const defaulted = unbounded ? datasetRange : undefined;
     const boundMin = runMin ?? defaulted?.first;
     const boundMax = runMax ?? defaulted?.last;
-    const inRange = allRuns.filter(
-      (run) =>
-        (boundMin === undefined || run.run >= boundMin) &&
-        (boundMax === undefined || run.run <= boundMax),
-    );
+    let excluded = 0;
+    let outside = 0;
+    const inRange = allRuns.filter(({ run }) => {
+      if ((boundMin !== undefined && run < boundMin) || (boundMax !== undefined && run > boundMax))
+        return false;
+      if (!datasetRange) return true;
+      if (run < datasetRange.first || run > datasetRange.last) {
+        outside++;
+        return true;
+      }
+      if (datasetRange.members.has(run)) return true;
+      excluded++;
+      return false;
+    });
     const runs = inRange.slice(0, limit);
     const next = inRange[limit];
 
@@ -634,15 +657,27 @@ export const getValidatedRuns = tool('cern_opendata_get_validated_runs', {
           : `Record ${dataset.recid} lists no run numbers or run period, so the runs span list ${listRecid}'s whole run periods (${noticeList(selected.run_periods)}); set run_min and run_max to narrow them.`,
       );
     } else if (dataset && datasetRange && (runMin === undefined) !== (runMax === undefined)) {
-      const outside = outsideDatasetRange(
-        inRange,
+      const notice = outsideDatasetRange(
+        { outside, total: inRange.length },
         datasetRange,
         { min: runMin, max: runMax },
         dataset.recid,
       );
-      if (outside) fragments.push(outside);
+      if (notice) fragments.push(notice);
     }
-    if (allRuns.length === 0) {
+    if (excluded && dataset) {
+      if (!inRange.length && defaulted)
+        fragments.push(
+          `List ${listRecid} certifies none of the runs record ${dataset.recid} lists.`,
+        );
+      fragments.push(
+        `Excluded ${countOf(excluded, 'certified run')} within the dataset range that record ${dataset.recid} does not list.`,
+      );
+      if (!defaulted)
+        fragments.push(
+          `Use list recid ${listRecid} with these bounds to include all certified runs.`,
+        );
+    } else if (allRuns.length === 0) {
       fragments.push(`List ${listRecid} certifies no runs.`);
     } else if (inRange.length === 0) {
       // A run filter leaves nothing only when a bound is set; one bound alone names its open side.
@@ -663,6 +698,7 @@ export const getValidatedRuns = tool('cern_opendata_get_validated_runs', {
       );
     }
 
+    const luminosity = await cmsLuminosity(service, budget, ctx, selected, inRange, fragments);
     finishListEnrichment(ctx, {
       shown: runs.length,
       total: inRange.length,
@@ -686,6 +722,7 @@ export const getValidatedRuns = tool('cern_opendata_get_validated_runs', {
       summary: totalsOf(allRuns),
       run_bounds: runBounds,
       selection: runBounds && totalsOf(inRange),
+      luminosity,
       runs,
     });
   },
@@ -740,21 +777,37 @@ export const getValidatedRuns = tool('cern_opendata_get_validated_runs', {
       );
     }
     if (result.selection) {
+      const label = dataset ? 'Selected inside run bounds' : 'Inside run bounds';
       const { first_run: first, last_run: last } = result.selection;
       const span =
         first === undefined && last === undefined
           ? ''
           : `, runs ${inlineOrNA(first)}–${inlineOrNA(last)}`;
       lines.push(
-        `**Inside run bounds:** ${countOf(result.selection.run_count, 'run')}, ${countOf(result.selection.lumi_section_count, 'luminosity section')}${span}`,
+        `**${label}:** ${countOf(result.selection.run_count, 'run')}, ${countOf(result.selection.lumi_section_count, 'luminosity section')}${span}`,
       );
     }
 
+    if (result.luminosity) {
+      const { recid, portal_url, tables } = result.luminosity;
+      lines.push(
+        '',
+        '### Integrated luminosity before trigger prescales',
+        `**Record:** ${inline(recid)} · ${printUrl(portal_url)}`,
+      );
+      for (const table of tables) {
+        lines.push(
+          '',
+          `**${table.luminometer}** · ${inline(table.file_key)} · ${printUrl(table.https_url)}`,
+          `**Recorded (pb⁻¹):** ${inlineOrNA(table.recorded_pb)} · **Delivered (pb⁻¹):** ${inlineOrNA(table.delivered_pb)}`,
+          `**Runs covered:** ${table.runs_covered} · **Lumi sections covered:** ${table.lumi_sections_covered} · **Missing runs:** ${table.runs_missing.join(', ') || 'none'}`,
+        );
+      }
+    }
     lines.push('', `### Runs (${result.runs.length})`);
     if (result.runs.length === 0) {
-      lines.push(
-        list ? 'No runs in range.' : 'No list read; pick one recid from the matched lists.',
-      );
+      if (!list) lines.push('No list read; pick one recid from the matched lists.');
+      else lines.push(dataset ? 'No runs matched this selection.' : 'No runs in range.');
     } else {
       lines.push(
         '| Run | Lumi sections | Lumi-section ranges |',

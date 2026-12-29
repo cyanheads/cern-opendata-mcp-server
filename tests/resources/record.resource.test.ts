@@ -69,6 +69,19 @@ afterEach(() => {
 });
 
 describe('cern-opendata://record/{recid} registration', () => {
+  it('distinguishes inline variables from the linked dictionary lookup', async () => {
+    const json = '/eos/opendata/cms/dataset-semantics/NanoAOD/30522/DoubleMuon_doc.json';
+    const { http } = servePool([
+      hit('30522', { recid: '30522', dataset_semantics_files: { json } }),
+    ]);
+    const record = await read('30522');
+    expect(record.dataset_semantics?.json_url).toBe(`https://opendata.cern.ch${json}`);
+    expect(record.variables).toBeUndefined();
+    expect(http.calls).toHaveLength(1);
+    expect(recordResource.description).toContain('inline variable dictionary');
+    expect(recordResource.description).toContain('variable_query');
+  });
+
   it('is registered as a JSON resource with a public 15-minute cache hint and no listing', () => {
     expect(allResourceDefinitions).toContain(recordResource);
     expect(recordResource.name).toBe('cern-opendata-record');
@@ -135,6 +148,8 @@ describe('cern-opendata://record/{recid} params', () => {
     ['https://opendata.cern.ch/record/atlas-160006', 'atlas-160006'],
     ['http://opendata.cern.ch/api/records/atlas-160006/files', 'atlas-160006'],
     ['atlas-0160006', 'atlas-160006'],
+    ['atlas%E2%80%93160006', 'atlas-160006'],
+    ['cms%e2%88%9206004', 'cms-6004'],
     ['cms-93956', 'cms-93956'],
   ])('reduces %j to %j, as the tools do', (raw, recid) => {
     expect(paramsFor(raw)).toEqual({ recid });
@@ -151,6 +166,9 @@ describe('cern-opendata://record/{recid} params', () => {
     ['atlas-'],
     ['atlas-0'],
     ['atlas_160006'],
+    ['atlas%E2%80%96160006'],
+    ['atlas%2F160006'],
+    ['atlas%25E2%2580%2593160006'],
     ['atlas-160006x'],
     ['abcdefghijklmnopq-160006'],
   ])('rejects %j with the recid grammar', (recid) => {
@@ -199,6 +217,23 @@ describe('cern-opendata://record/{recid} read', () => {
     const record = await read('06004');
     expect(record).toMatchObject({ recid: '6004', matched_inputs: ['6004'] });
     expect(new URL(http.calls[0]?.request.url ?? '').searchParams.get('q')).toBe('recid:(6004)');
+  });
+
+  it('resolves a pasted resource ID and preserves original spellings on a batch lookup', async () => {
+    servePool([collisionDatasetHit, prefixedCmsHit]);
+    expect((await read('CMS–93956')).recid).toBe('cms-93956');
+    const path = '/DoubleMuParked/Run2012B–22Jan2013–v1/AOD';
+    const result = await runToolContract(getRecords, { ids: [path, 'CMS–93956', 'CMS-93956'] });
+    expect(result.structuredContent).toMatchObject({
+      records: [
+        { recid: '6004', matched_inputs: [path] },
+        { recid: 'cms-93956', matched_inputs: ['CMS–93956', 'CMS-93956'] },
+      ],
+      missing: [],
+    });
+    expect(result.content).toEqual(
+      expect.arrayContaining([expect.objectContaining({ text: expect.stringContaining(path) })]),
+    );
   });
 
   it('reads a prefixed recid, lowercased, from one lookup search', async () => {

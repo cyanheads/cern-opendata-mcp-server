@@ -40,6 +40,7 @@ export interface RawFile {
   key?: string;
   size?: number;
   uri?: string;
+  version_id?: string;
 }
 
 /** One entry of `_file_indices`, or the body of `GET /record/{recid}/file_index/{key}`. */
@@ -340,6 +341,7 @@ export type RunListVariant = 'full' | 'muons_only';
 export interface ValidatedRunList {
   collision_energy?: string;
   file_key: string;
+  file_version?: string;
   recid: string;
   run_periods: string[];
   /** Key with `_MuonPhys`, a trailing `_v<n>` and the extension removed; twins share it. */
@@ -476,7 +478,9 @@ export interface RecordRelation {
 
 /** One variable of a record's dictionary; `description_html` as received. */
 export interface RecordVariable {
+  counter?: string;
   description_html?: string;
+  tree?: string;
   type?: string;
   unit?: string;
   variable: string;
@@ -567,4 +571,6 @@ export interface RecordShape extends ProductionMetadata {
   use_with_html?: string;
   validation_html?: string;
   variables?: RecordVariable[];
+  variables_matched?: number;
+  variables_total?: number;
 }

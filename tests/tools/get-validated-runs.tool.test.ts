@@ -70,7 +70,34 @@ interface Upstream {
   specs?: readonly ListSpec[];
 }
 
-/** The three routes the tool reads: the collection, a record lookup and a list file. */
+const separate =
+  'Use pxl and hfoc separately. Per-run totals cannot apply the CMS fallback from pxl to hfoc per luminosity section.';
+const unavailable = (id: string, variant = 'full') =>
+  `No per-run luminosity table is available for list ${id} (${variant}).`;
+
+function tableBody(rows: [number, number, string, string][], unit = 'ub') {
+  const count = rows.reduce((sum, row) => sum + row[1], 0);
+  return `| run:fill | time | nls | ncms | delivered(/${unit}) | recorded(/${unit}) |
+${rows.map(([run, sections, delivered, recorded]) => `| ${run}:1117 | 05/22/10 06:06:05 | ${sections} | ${sections} | ${delivered} | ${recorded} |`).join('\n')}
+#Summary:
+| nfill | nrun | nls | ncms | totdelivered(/${unit}) | totrecorded(/${unit}) |
+| 1 | ${rows.length} | ${count} | ${count} | 0.001 | 0.001 |`;
+}
+
+/** Supply complete tables for selection tests, with explicit rows in luminosity tests. */
+function completeTable(body: unknown = RUN_LIST_BODY) {
+  const rows: [number, number, string, string][] = [];
+  if (body && typeof body === 'object') {
+    for (const [id, ranges] of Object.entries(body)) {
+      if (!Array.isArray(ranges)) continue;
+      const sections = ranges.reduce((sum, [start, end]) => sum + end - start + 1, 0);
+      rows.push([Number(id), sections, '10.000', '9.000']);
+    }
+  }
+  return new Response(tableBody(rows));
+}
+
+/** The collection, a record lookup, the run file and optional luminosity tables. */
 function routes({ specs = LIST_SPECS, collection, records = {}, files = {} }: Upstream = {}) {
   return [
     portalRoute('/api/records/', () => jsonResponse(collection ?? validatedRunsSearchBody(specs)), {
@@ -85,6 +112,7 @@ function routes({ specs = LIST_SPECS, collection, records = {}, files = {} }: Up
       },
       { query: (params) => params.get('q')?.startsWith('recid:') === true },
     ),
+    portalRoute(/^\/record\/1054\/files\//, () => completeTable(files['1002'])),
     portalRoute(/^\/record\/[^/]+\/files\/.+$/, (request) => {
       const recid = /^\/record\/([^/]+)\//.exec(new URL(request.url).pathname)?.[1] ?? '';
       return jsonResponse(recid in files ? files[recid] : RUN_LIST_BODY);
@@ -236,7 +264,9 @@ describe('cern_opendata_get_validated_runs input', () => {
     });
     const result = await run({ recid: 'cms-1002' });
     expect(success(result).list?.recid).toBe('1002');
-    expect(requestsOf(http).at(-1)).toBe(`/record/1002/files/${KEY_1002}`);
+    expect(requestsOf(http).filter((p) => p.startsWith('/record/1002/files/'))).toEqual([
+      `/record/1002/files/${KEY_1002}`,
+    ]);
     expect(textOf(result)).toContain('## Validated runs: list 1002 (full)');
   });
 
@@ -356,9 +386,13 @@ describe('cern_opendata_get_validated_runs list recid and the twin rule', () => 
       },
     ]);
     expect(result).not.toHaveProperty('dataset');
-    expect(result).not.toHaveProperty('notice');
+    expect(result.notice).toBe(separate);
     const paths = requestsOf(http);
-    expect(paths).toHaveLength(2);
+    expect(paths).toHaveLength(4);
+    expect(paths.slice(2).sort()).toEqual([
+      '/record/1054/files/2012lumi_hfoc.txt',
+      '/record/1054/files/2012lumi_pxl.txt',
+    ]);
     expect(paths[0]).toMatch(/^\/api\/records\/\?/);
     expect(paths[1]).toBe(`/record/1002/files/${KEY_1002}`);
   });
@@ -373,11 +407,11 @@ describe('cern_opendata_get_validated_runs list recid and the twin rule', () => 
     expect(params?.has('skip_files')).toBe(false);
   });
 
-  it('uses a muons-only list as named when variant is omitted (Decision 22), with no notice', async () => {
+  it('uses a muons-only list as named when variant is omitted (Decision 22), without a swap notice', async () => {
     const { http } = serve();
     const result = success(await run({ recid: '1005' }));
     expect(result.list).toMatchObject({ recid: '1005', variant: 'muons_only', file_key: KEY_1005 });
-    expect(result).not.toHaveProperty('notice');
+    expect(result.notice).toBe(unavailable('1005', 'muons_only'));
     expect(requestsOf(http)[1]).toBe(`/record/1005/files/${KEY_1005}`);
   });
 
@@ -388,8 +422,8 @@ describe('cern_opendata_get_validated_runs list recid and the twin rule', () => 
     const { http } = serve();
     const result = success(await run({ recid, variant } as never));
     expect(result.list?.recid).toBe(recid);
-    expect(result).not.toHaveProperty('notice');
-    expect(http.calls).toHaveLength(2);
+    expect(result.notice).toBe(recid === '1002' ? separate : unavailable('1005', 'muons_only'));
+    expect(http.calls).toHaveLength(recid === '1002' ? 4 : 2);
   });
 
   it.each([
@@ -413,7 +447,7 @@ describe('cern_opendata_get_validated_runs list recid and the twin rule', () => 
       expect(result.list).toMatchObject({ recid: twin, file_key: twinKey, variant });
       expect(result.matched_lists.map((m) => m.recid)).toEqual([twin]);
       expect(result.notice).toBe(
-        `List ${recid} is the ${namedVariant} variant; its ${variant} twin ${twin} is returned because variant was set. Call cern_opendata_get_validated_runs with recid ${recid} and no variant for the list as named.`,
+        `List ${recid} is the ${namedVariant} variant; its ${variant} twin ${twin} is returned because variant was set. Call cern_opendata_get_validated_runs with recid ${recid} and no variant for the list as named. ${twin === '1002' ? separate : unavailable(twin, variant)}`,
       );
       expect(requestsOf(http)[1]).toBe(`/record/${twin}/files/${twinKey}`);
     },
@@ -496,7 +530,7 @@ describe('cern_opendata_get_validated_runs dataset recid', () => {
       dataset: { run_period: [period] },
       list: { recid: '1002', run_periods: ['Run2012B'] },
     });
-    expect(success(response)).not.toHaveProperty('notice');
+    expect(success(response).notice).toBe(separate);
     expect(textOf(response)).toContain(period);
     expect(JSON.stringify(response.content)).not.toContain('lists no run numbers');
   });
@@ -511,7 +545,8 @@ describe('cern_opendata_get_validated_runs dataset recid', () => {
       run_period: ['Run2012B'],
     });
     const paths = requestsOf(http);
-    expect(paths).toHaveLength(3);
+    expect(paths).toHaveLength(5);
+    expect(paths.filter((p) => p.startsWith('/record/1002/files/'))).toHaveLength(1);
     const record = requestedUrls(http)[1]?.searchParams;
     expect(record?.get('q')).toBe('recid:6004');
     expect(record?.get('size')).toBe('1');
@@ -526,9 +561,9 @@ describe('cern_opendata_get_validated_runs dataset recid', () => {
     expect(result.list).toMatchObject({ recid: '1005', variant: 'muons_only' });
     expect(result.matched_lists.map((m) => m.recid)).toEqual(['1005']);
     expect(result.dataset?.recid).toBe('6004');
-    // The fixture lists no run numbers, so only the whole-list notice applies.
+    // The fixture lists no run numbers, so the whole-list notice still applies.
     expect(result.notice).toBe(
-      "Record 6004 lists no run numbers, so the runs span list 1005's whole run periods (Run2012A, Run2012B, Run2012C, Run2012D), not only the dataset's Run2012B; set run_min and run_max to narrow them.",
+      `Record 6004 lists no run numbers, so the runs span list 1005's whole run periods (Run2012A, Run2012B, Run2012C, Run2012D), not only the dataset's Run2012B; set run_min and run_max to narrow them. ${unavailable('1005', 'muons_only')}`,
     );
   });
 
@@ -847,15 +882,85 @@ describe('cern_opendata_get_validated_runs dataset run bounds', () => {
       { run_period: ['Run2012C'], run_numbers: runNumbers },
     );
 
+  it('distinguishes a dataset with no certified members from an empty range', async () => {
+    const { http } = serve({ files, records: { '6030': listing(['999', '1010']) } });
+    const response = await run({ recid: '6030' });
+    const result = success(response);
+    expect(result.runs).toEqual([]);
+    expect(result).toMatchObject({
+      shown: 0,
+      totalCount: 0,
+      truncated: false,
+      selection: { run_count: 0, lumi_section_count: 0 },
+    });
+    expect(result.selection).not.toHaveProperty('first_run');
+    expect(result.summary?.run_count).toBe(10);
+    expect(result.notice).toContain('List 1002 certifies none of the runs record 6030 lists');
+    expect(result.notice).toContain('Excluded 10 certified runs');
+    expect(textOf(response)).toContain('### Runs (0)\nNo runs matched this selection.');
+    expect(textOf(response)).not.toContain('No runs in range.');
+    expect(textOf(response)).toContain(
+      '**Selected inside run bounds:** 0 runs, 0 luminosity sections',
+    );
+    expect(textOf(response, 1)).toContain(result.notice);
+    expect(http.calls).toHaveLength(3);
+  });
+
+  it('skips unlisted runs before paging across gaps and before counting outside runs', async () => {
+    serve({
+      files: { ...files, '1005': syntheticRuns(10) },
+      records: { '6030': listing(['1006', 'bad', '1003', '1003', '01008']) },
+    });
+    const response = await run({ recid: '6030', limit: 1 });
+    const first = success(response);
+    expect(first.runs.map((r) => r.run)).toEqual([1003]);
+    expect(first.selection).toEqual({
+      run_count: 3,
+      lumi_section_count: 47,
+      first_run: 1003,
+      last_run: 1008,
+    });
+    expect(first.notice).toContain('Excluded 3 certified runs');
+    expect(first.notice).toContain('run_min set to 1006 and run_max set to 1008');
+    expect(textOf(response, 1)).toContain(first.notice);
+    const second = success(await run({ recid: '6030', run_min: 1006, run_max: 1008 }));
+    expect(second.runs.map((r) => r.run)).toEqual([1006, 1008]);
+    expect(second.notice).toContain('Excluded 1 certified run ');
+    const left = success(await run({ recid: '6030', run_max: 1005 }));
+    expect(left.notice).toContain('3 of 4 runs are outside');
+    expect(left.notice).toContain('Excluded 2 certified runs');
+    const right = success(await run({ recid: '6030', run_min: 1006 }));
+    expect(right.notice).toContain('1 of 3 runs is outside');
+    const twin = success(await run({ recid: '6030', variant: 'muons_only' }));
+    expect(twin.list?.recid).toBe('1005');
+    expect(twin.runs.map((r) => r.run)).toEqual([1003, 1006, 1008]);
+  });
+
+  it('keeps explicit bounds spanning both sides of a dataset, even past page one', async () => {
+    serve({ files, records: { '6030': listing(['1003', '1004']) } });
+    const first = success(await run({ recid: '6030', run_min: 1002, run_max: 1005, limit: 2 }));
+    expect(first.runs.map((r) => r.run)).toEqual([1002, 1003]);
+    expect(first.notice).toContain('run_min set to 1004 and run_max set to 1005');
+    const second = success(await run({ recid: '6030', run_min: 1004, run_max: 1005, limit: 2 }));
+    expect(second.runs.map((r) => r.run)).toEqual([1004, 1005]);
+    expect(second.selection).toEqual({
+      run_count: 2,
+      lumi_section_count: 29,
+      first_run: 1004,
+      last_run: 1005,
+    });
+    expect(second.truncated).toBe(false);
+  });
+
   it('defaults run_min and run_max to the first and last run the dataset lists, and says how to get the whole list', async () => {
-    serve({ files, records: { '6030': listing(['1003', '1004', '1006']) } });
+    serve({ files, records: { '6030': listing(['1003', '1004', '1005', '1006']) } });
     const result = success(await run({ recid: '6030' }));
     expect(result.runs.map((r) => r.run)).toEqual([1003, 1004, 1005, 1006]);
     expect(result.run_bounds).toEqual({ run_min: 1003, run_max: 1006, source: 'dataset' });
     expect(result).toMatchObject({ truncated: false, shown: 4, totalCount: 4 });
     expect(result.summary).toMatchObject({ run_count: 10, first_run: 1000, last_run: 1009 });
     expect(result.notice).toBe(
-      'Runs are limited to 1003–1006, the first and last run record 6030 lists; list 1002 covers Run2012A, Run2012B, Run2012C, Run2012D. For the whole list, call cern_opendata_get_validated_runs with recid 1002.',
+      `Runs are limited to 1003–1006, the first and last run record 6030 lists; list 1002 covers Run2012A, Run2012B, Run2012C, Run2012D. For the whole list, call cern_opendata_get_validated_runs with recid 1002. ${separate}`,
     );
   });
 
@@ -886,12 +991,12 @@ describe('cern_opendata_get_validated_runs dataset run bounds', () => {
   });
 
   it('keeps a bound the caller sets and defaults neither, echoing it as input', async () => {
-    serve({ files, records: { '6030': listing(['1003', '1006']) } });
+    serve({ files, records: { '6030': listing(['1003', '1004', '1005', '1006']) } });
     const result = success(await run({ recid: '6030', run_min: 1005 }));
     expect(result.runs.map((r) => r.run)).toEqual([1005, 1006, 1007, 1008, 1009]);
     expect(result.run_bounds).toEqual({ run_min: 1005, source: 'input' });
     expect(result.notice).toBe(
-      '3 of 5 runs are outside 1003–1006, the first and last run record 6030 lists. Set run_min to 1005 and run_max to 1006 to keep to the dataset.',
+      `3 of 5 runs are outside 1003–1006, the first and last run record 6030 lists. Set run_min to 1005 and run_max to 1006 to keep to the dataset. ${separate}`,
     );
   });
 
@@ -900,13 +1005,13 @@ describe('cern_opendata_get_validated_runs dataset run bounds', () => {
 
     it.each([
       [
-        ['1003', '1006'],
+        ['1003', '1004', '1005', '1006'],
         { run_max: 1004 },
         [1000, 1001, 1002, 1003, 1004],
         '3 of 5 runs are outside 1003–1006, the first and last run record 6030 lists. Set run_min to 1003 and run_max to 1004 to keep to the dataset.',
       ],
       [
-        ['1003', '1006'],
+        ['1003', '1004', '1005', '1006'],
         { run_min: 1001 },
         [1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009],
         '5 of 9 runs are outside 1003–1006, the first and last run record 6030 lists. Set run_min to 1003 and run_max to 1006 to keep to the dataset.',
@@ -924,13 +1029,13 @@ describe('cern_opendata_get_validated_runs dataset run bounds', () => {
         "3 of 3 runs are outside 1003–1006, the first and last run record 6030 lists. Call cern_opendata_get_validated_runs with recid 6030 and no run bounds for the dataset's runs.",
       ],
       [
-        ['1003', '1008'],
+        ['1003', '1004', '1005', '1006', '1007', '1008'],
         { run_min: 1005 },
         [1005, 1006, 1007, 1008, 1009],
         '1 of 5 runs is outside 1003–1008, the first and last run record 6030 lists. Set run_min to 1005 and run_max to 1008 to keep to the dataset.',
       ],
       [
-        ['1006', 'n/a', '1003'],
+        ['1006', 'n/a', '1003', '1005', '1004'],
         { run_max: 1009 },
         [1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009],
         '6 of 10 runs are outside 1003–1006, the first and last run record 6030 lists. Set run_min to 1003 and run_max to 1006 to keep to the dataset.',
@@ -946,24 +1051,24 @@ describe('cern_opendata_get_validated_runs dataset run bounds', () => {
         expect(result.totalCount).toBe(expected.length);
         expect(result.selection?.run_count).toBe(expected.length);
         expect(result.summary).toEqual(wholeList);
-        expect(result.notice).toBe(notice);
-        expect(textOf(response, 1).split('\n')).toContain(`> ${notice}`);
+        expect(result.notice).toBe(`${notice} ${separate}`);
+        expect(textOf(response, 1).split('\n')).toContain(`> ${notice} ${separate}`);
       },
     );
 
     it('precedes the paging fragment, and following the paging notice reaches the no-overlap advice', async () => {
-      serve({ files, records: { '6030': listing(['1003', '1006']) } });
+      serve({ files, records: { '6030': listing(['1003', '1004', '1005', '1006']) } });
       const first = success(await run({ recid: '6030', run_min: 1005, limit: 2 }));
       expect(first.notice).toBe(
-        '3 of 5 runs are outside 1003–1006, the first and last run record 6030 lists. Set run_min to 1005 and run_max to 1006 to keep to the dataset. Showing 2 of 5 runs; call cern_opendata_get_validated_runs again with run_min set to 1007, or download the whole list from list.https_url.',
+        `3 of 5 runs are outside 1003–1006, the first and last run record 6030 lists. Set run_min to 1005 and run_max to 1006 to keep to the dataset. Showing 2 of 5 runs; call cern_opendata_get_validated_runs again with run_min set to 1007, or download the whole list from list.https_url. ${separate}`,
       );
       const second = success(await run({ recid: '6030', run_min: 1007, limit: 2 }));
       expect(second.notice).toBe(
-        "3 of 3 runs are outside 1003–1006, the first and last run record 6030 lists. Call cern_opendata_get_validated_runs with recid 6030 and no run bounds for the dataset's runs. Showing 2 of 3 runs; call cern_opendata_get_validated_runs again with run_min set to 1009, or download the whole list from list.https_url.",
+        `3 of 3 runs are outside 1003–1006, the first and last run record 6030 lists. Call cern_opendata_get_validated_runs with recid 6030 and no run bounds for the dataset's runs. Showing 2 of 3 runs; call cern_opendata_get_validated_runs again with run_min set to 1009, or download the whole list from list.https_url. ${separate}`,
       );
       const last = success(await run({ recid: '6030', run_min: 1009, limit: 2 }));
       expect(last.notice).toBe(
-        "1 of 1 runs is outside 1003–1006, the first and last run record 6030 lists. Call cern_opendata_get_validated_runs with recid 6030 and no run bounds for the dataset's runs.",
+        `1 of 1 runs is outside 1003–1006, the first and last run record 6030 lists. Call cern_opendata_get_validated_runs with recid 6030 and no run bounds for the dataset's runs. ${separate}`,
       );
       expect(last.truncated).toBe(false);
       expect([...first.runs, ...second.runs, ...last.runs].map((r) => r.run)).toEqual([
@@ -971,26 +1076,29 @@ describe('cern_opendata_get_validated_runs dataset run bounds', () => {
       ]);
     });
 
-    it('adds no notice when every run inside run_bounds is inside the dataset range', async () => {
-      serve({ files, records: { '6030': listing(['1003', '1009']) } });
+    it('adds no scope notice when every selected run is inside the dataset range', async () => {
+      serve({
+        files,
+        records: { '6030': listing(['1003', '1004', '1005', '1006', '1007', '1008', '1009']) },
+      });
       const result = success(await run({ recid: '6030', run_min: 1005 }));
       expect(result.runs.map((r) => r.run)).toEqual([1005, 1006, 1007, 1008, 1009]);
-      expect(result).not.toHaveProperty('notice');
+      expect(result.notice).toBe(separate);
     });
 
-    it('adds no notice when the caller set both bounds, even past the dataset range', async () => {
-      serve({ files, records: { '6030': listing(['1003', '1006']) } });
+    it('adds no scope notice with both bounds, even past the dataset range', async () => {
+      serve({ files, records: { '6030': listing(['1003', '1004', '1005', '1006']) } });
       const result = success(await run({ recid: '6030', run_min: 1001, run_max: 1009 }));
       expect(result.runs).toHaveLength(9);
-      expect(result).not.toHaveProperty('notice');
+      expect(result.notice).toBe(separate);
     });
 
-    it('adds no notice for a dataset whose run_numbers hold no run number', async () => {
+    it('adds no scope notice for a dataset whose run_numbers hold no run number', async () => {
       serve({ files, records: { '6030': listing(['n/a', ' ', '10e3']) } });
       const result = success(await run({ recid: '6030', run_min: 1005 }));
       expect(result.runs).toHaveLength(5);
       expect(result.run_bounds).toEqual({ run_min: 1005, source: 'input' });
-      expect(result).not.toHaveProperty('notice');
+      expect(result.notice).toBe(separate);
     });
 
     it('keeps only the empty-range fragment when no run falls inside run_bounds', async () => {
@@ -1004,19 +1112,22 @@ describe('cern_opendata_get_validated_runs dataset run bounds', () => {
 
     it('leaves a list recid and a period selector with one bound as they were', async () => {
       serve({ files: { '1002': { '190456': [[1, 2]], '193834': [[3, 4]], '198049': [[5, 6]] } } });
-      expect(success(await run({ recid: '1002', run_min: 193834 }))).not.toHaveProperty('notice');
+      expect(success(await run({ recid: '1002', run_min: 193834 })).notice).toBe(separate);
       expect(success(await run({ run_period: 'Run2012B', run_min: 193834 })).notice).toBe(
-        'Run period Run2012B selected list 1002, which covers Run2012A, Run2012B, Run2012C, Run2012D. Runs are filtered from 193834 onward. To narrow to a specific period, use a dataset recid from that period or set both run_min and run_max.',
+        `Run period Run2012B selected list 1002, which covers Run2012A, Run2012B, Run2012C, Run2012D. Runs are filtered from 193834 onward. To narrow to a specific period, use a dataset recid from that period or set both run_min and run_max. ${separate}`,
       );
     });
   });
 
   it('carries run_max in the paging notice, so following it stays inside the dataset range', async () => {
-    serve({ files, records: { '6030': listing(['1002', '1007']) } });
+    serve({
+      files,
+      records: { '6030': listing(['1002', '1003', '1004', '1005', '1006', '1007']) },
+    });
     const first = success(await run({ recid: '6030', limit: 2 }));
     expect(first.notice).toBe(
       'Runs are limited to 1002–1007, the first and last run record 6030 lists; list 1002 covers Run2012A, Run2012B, Run2012C, Run2012D. For the whole list, call cern_opendata_get_validated_runs with recid 1002. ' +
-        'Showing 2 of 6 runs; call cern_opendata_get_validated_runs again with run_min set to 1004 and run_max set to 1007, or download the whole list from list.https_url.',
+        `Showing 2 of 6 runs; call cern_opendata_get_validated_runs again with run_min set to 1004 and run_max set to 1007, or download the whole list from list.https_url. ${separate}`,
     );
     const seen = first.runs.map((r) => r.run);
     let notice = first.notice;
@@ -1039,7 +1150,7 @@ describe('cern_opendata_get_validated_runs dataset run bounds', () => {
     expect(result).not.toHaveProperty('run_bounds');
     expect(result.runs).toHaveLength(2);
     expect(result.notice).toBe(
-      "Record 6004 lists no run numbers, so the runs span list 1002's whole run periods (Run2012A, Run2012B, Run2012C, Run2012D), not only the dataset's Run2012B; set run_min and run_max to narrow them.",
+      `Record 6004 lists no run numbers, so the runs span list 1002's whole run periods (Run2012A, Run2012B, Run2012C, Run2012D), not only the dataset's Run2012B; set run_min and run_max to narrow them. ${separate}`,
     );
   });
 
@@ -1051,16 +1162,16 @@ describe('cern_opendata_get_validated_runs dataset run bounds', () => {
     });
     serve({ records: { '6200': bare } });
     expect(success(await run({ recid: '6200' })).notice).toBe(
-      "Record 6200 lists no run numbers or run period, so the runs span list 1002's whole run periods (Run2012A, Run2012B, Run2012C, Run2012D); set run_min and run_max to narrow them.",
+      `Record 6200 lists no run numbers or run period, so the runs span list 1002's whole run periods (Run2012A, Run2012B, Run2012C, Run2012D); set run_min and run_max to narrow them. ${separate}`,
     );
   });
 
-  it("adds no notice when the list covers only the dataset's own periods, in any case", async () => {
+  it("adds no scope notice when the list covers only the dataset's own periods, in any case", async () => {
     const d = datasetLinkingLists('6106', { abstract: ['14208'] }, { run_period: ['run2011a'] });
     serve({ records: { '6106': d } });
     const result = success(await run({ recid: '6106' }));
     expect(result.list?.recid).toBe('14208');
-    expect(result).not.toHaveProperty('notice');
+    expect(result.notice).toBe(unavailable('14208'));
     expect(result).not.toHaveProperty('run_bounds');
   });
 
@@ -1069,7 +1180,7 @@ describe('cern_opendata_get_validated_runs dataset run bounds', () => {
     const result = success(await run({ recid: '6004', run_max: 190456 }));
     expect(result.runs.map((r) => r.run)).toEqual([190456]);
     expect(result.run_bounds).toEqual({ run_max: 190456, source: 'input' });
-    expect(result).not.toHaveProperty('notice');
+    expect(result.notice).toBe(separate);
   });
 
   it('applies no bounds when several lists match and none is read', async () => {
@@ -1111,13 +1222,13 @@ describe('cern_opendata_get_validated_runs selection inside run_bounds', () => {
       'bounds defaulted from a dataset',
       { recid: '6030' },
       ['1003', '1004', '1006'],
-      { run_count: 4, lumi_section_count: 58, first_run: 1003, last_run: 1006 },
+      { run_count: 3, lumi_section_count: 43, first_run: 1003, last_run: 1006 },
     ],
     [
       'a dataset with one bound, counting runs outside the dataset too',
       { recid: '6030', run_min: 1005 },
       ['1003', '1006'],
-      { run_count: 5, lumi_section_count: 85, first_run: 1005, last_run: 1009 },
+      { run_count: 4, lumi_section_count: 70, first_run: 1006, last_run: 1009 },
     ],
     [
       'a list recid with run_max',
@@ -1270,7 +1381,7 @@ describe('cern_opendata_get_validated_runs run period', () => {
     const byList = success(await run({ recid: '77' }));
     expect(result).toEqual(byList);
     expect(result.runs).toHaveLength(1);
-    expect(result.notice).toBeUndefined();
+    expect(result.notice).toBe(unavailable('77'));
   });
 
   it.each([
@@ -1314,7 +1425,7 @@ describe('cern_opendata_get_validated_runs run period', () => {
       expect(result.run_bounds).toEqual(bounds);
       expect(result.runs.map(({ run }) => run)).toEqual(runs);
       expect(result.totalCount).toBe(runs.length);
-      expect(http.calls).toHaveLength(2);
+      expect(http.calls).toHaveLength(4);
 
       expect(result.notice).toContain(
         'Run period Run2012B selected list 1002, which covers Run2012A, Run2012B, Run2012C, Run2012D.',
@@ -1353,7 +1464,7 @@ describe('cern_opendata_get_validated_runs run period', () => {
       const result = success(await run({ run_period: runPeriod }));
       expect(result.list?.recid).toBe('1002');
       expect(result).not.toHaveProperty('dataset');
-      expect(http.calls).toHaveLength(2);
+      expect(http.calls).toHaveLength(4);
     },
   );
 
@@ -1612,7 +1723,7 @@ describe('cern_opendata_get_validated_runs runs', () => {
       expect(result.totalCount).toBe(expected.length);
       expect(result.summary?.run_count).toBe(10);
       expect(result.run_bounds).toEqual({ ...bounds, source: 'input' });
-      expect(result).not.toHaveProperty('notice');
+      expect(result.notice).toBe(separate);
     });
 
     it('echoes no run_bounds when neither bound applies', async () => {
@@ -1672,7 +1783,7 @@ describe('cern_opendata_get_validated_runs runs', () => {
       expect(result.runs.map((r) => r.run)).toEqual([1000, 1001]);
       expect(result).toMatchObject({ truncated: true, shown: 2, cap: 2, totalCount: 5 });
       expect(result.notice).toBe(
-        'Showing 2 of 5 runs; call cern_opendata_get_validated_runs again with run_min set to 1002, or download the whole list from list.https_url.',
+        `Showing 2 of 5 runs; call cern_opendata_get_validated_runs again with run_min set to 1002, or download the whole list from list.https_url. ${separate}`,
       );
       expect(result.summary?.run_count).toBe(5);
     });
@@ -1699,7 +1810,7 @@ describe('cern_opendata_get_validated_runs runs', () => {
     it('carries a run_max the caller set into the paging notice', async () => {
       serve({ files });
       expect(success(await run({ recid: '1002', limit: 2, run_max: 1004 })).notice).toBe(
-        'Showing 2 of 5 runs; call cern_opendata_get_validated_runs again with run_min set to 1002 and run_max set to 1004, or download the whole list from list.https_url.',
+        `Showing 2 of 5 runs; call cern_opendata_get_validated_runs again with run_min set to 1002 and run_max set to 1004, or download the whole list from list.https_url. ${separate}`,
       );
     });
 
@@ -1715,7 +1826,7 @@ describe('cern_opendata_get_validated_runs runs', () => {
       serve({ files });
       const result = success(await run({ recid: '1002', limit: 5 }));
       expect(result).toMatchObject({ truncated: false, shown: 5, cap: 5, totalCount: 5 });
-      expect(result).not.toHaveProperty('notice');
+      expect(result.notice).toBe(separate);
     });
 
     it('returns 2,000 runs on one page and truncates a 2,001-run list', async () => {
@@ -1734,15 +1845,16 @@ describe('cern_opendata_get_validated_runs runs', () => {
       expect(result.runs).toHaveLength(2000);
       expect(result.runs.at(-1)?.run).toBe(2999);
       expect(result).toMatchObject({ truncated: true, shown: 2000, cap: 2000, totalCount: 2001 });
-      const notice = `${clamped} Showing 2000 of 2001 runs; call cern_opendata_get_validated_runs again with run_min set to 3000, or download the whole list from list.https_url.`;
+      const notice = `${clamped} Showing 2000 of 2001 runs; call cern_opendata_get_validated_runs again with run_min set to 3000, or download the whole list from list.https_url. ${separate}`;
       expect(result.notice).toBe(notice);
       expect(textOf(first, 1).split('\n')).toContain(`> ${notice}`);
 
       const rest = success(await run({ recid: '1002', limit: 2001, run_min: 3000 }));
       expect(rest.runs.map((entry) => entry.run)).toEqual([3000]);
       expect(rest).toMatchObject({ truncated: false, shown: 1, cap: 2000, totalCount: 1 });
-      expect(rest.notice).toBe(clamped);
-      expect(http.calls).toHaveLength(3);
+      expect(rest.notice).toBe(`${clamped} ${separate}`);
+      expect(http.calls).toHaveLength(5);
+      expect(requestsOf(http).filter((p) => p.startsWith('/record/1002/files/'))).toHaveLength(2);
     });
 
     it('serves a limit above 10,000 at 2000 and leaves 2000 itself unnamed', async () => {
@@ -1750,11 +1862,11 @@ describe('cern_opendata_get_validated_runs runs', () => {
       const ceiling = success(await run({ recid: '1002', limit: 10_001 }));
       expect(ceiling).toMatchObject({ truncated: false, shown: 5, cap: 2000 });
       expect(ceiling.notice).toBe(
-        "limit 10001 is above this tool's maximum of 2000, so 2000 was applied.",
+        `limit 10001 is above this tool's maximum of 2000, so 2000 was applied. ${separate}`,
       );
       const atCap = success(await run({ recid: '1002', limit: 2000 }));
       expect(atCap).toMatchObject({ shown: 5, cap: 2000 });
-      expect(atCap).not.toHaveProperty('notice');
+      expect(atCap.notice).toBe(separate);
     });
 
     it('names a limit above 2000 ahead of the candidates when several lists match', async () => {
@@ -1809,6 +1921,37 @@ describe('cern_opendata_get_validated_runs runs', () => {
 });
 
 describe('cern_opendata_get_validated_runs collection cache', () => {
+  it('reuses a certification file only for the same published version', async () => {
+    const clock = fakeClock();
+    let version = 'v1';
+    let reads = 0;
+    const { http } = installService(
+      [
+        portalRoute('/api/records/', () => {
+          const row = validatedListHit({ recid: '1002', key: KEY_1002, periods: ['Run2012B'] });
+          Object.assign(row.metadata._files?.[0] ?? {}, { version_id: version });
+          return jsonResponse(searchBody([row]));
+        }),
+        portalRoute(/^\/record\/1002\/files\//, () => {
+          reads++;
+          return jsonResponse(version === 'v1' ? RUN_LIST_BODY : { '190459': [[1, 2]] });
+        }),
+        portalRoute(/^\/record\/1054\/files\//, () => completeTable()),
+      ],
+      { now: clock.now, listCacheTtlMs: 60_000 },
+    );
+    const first = success(await run({ recid: '1002', limit: 1 }));
+    expect(first.totalCount).toBe(2);
+    const repeated = success(await run({ recid: '1002', run_min: 190459 }));
+    expect(repeated.runs.map((r) => r.run)).toEqual([190459]);
+    expect(reads).toBe(1);
+    version = 'v2';
+    clock.advance(60_000);
+    expect(success(await run({ recid: '1002' })).totalCount).toBe(1);
+    expect(reads).toBe(2);
+    expect(requestsOf(http).filter((p) => p.includes('collections='))).toHaveLength(2);
+  });
+
   it('reads the collection once across calls, and each list file once per call', async () => {
     const { http } = serve();
     await run({ recid: '1002' });
@@ -1816,7 +1959,10 @@ describe('cern_opendata_get_validated_runs collection cache', () => {
     await run({ recid: '14208' });
     const paths = requestsOf(http);
     expect(paths.filter((p) => p.startsWith('/api/records/'))).toHaveLength(1);
-    expect(paths.filter((p) => p.startsWith('/record/'))).toHaveLength(3);
+    expect(
+      paths.filter((p) => p.startsWith('/record/') && !p.startsWith('/record/1054/')),
+    ).toHaveLength(3);
+    expect(paths.filter((p) => p.startsWith('/record/1054/'))).toHaveLength(2);
   });
 
   it('reads the collection again after the cache expires', async () => {
@@ -1944,11 +2090,11 @@ describe('cern_opendata_get_validated_runs enrichment', () => {
     });
   });
 
-  it('under-cap page: fewer runs than the cap, not truncated, no notice, totals match', async () => {
+  it('under-cap page: fewer runs than the cap, no paging notice, totals match', async () => {
     serve();
     const result = success(await run({ recid: '1002', limit: 10 }));
     expect(result).toMatchObject({ truncated: false, shown: 2, cap: 10, totalCount: 2 });
-    expect(result).not.toHaveProperty('notice');
+    expect(result.notice).toBe(separate);
   });
 
   it('under-cap page with a swap notice: still not truncated, the notice rides on notice', async () => {
@@ -1980,6 +2126,202 @@ describe('cern_opendata_get_validated_runs enrichment', () => {
   });
 });
 
+describe('cern_opendata_get_validated_runs luminosity', () => {
+  it.each([
+    ['1000', '1050', ['2010lumi.txt'], ['hfoc']],
+    ['1001', '1053', ['2011lumi_pxl.txt', '2011lumi_hfoc.txt'], ['pxl', 'hfoc']],
+    ['1002', '1054', ['2012lumi_pxl.txt', '2012lumi_hfoc.txt'], ['pxl', 'hfoc']],
+    ['14210', '1055', ['2015lumi.txt'], ['composite']],
+    ['14212', '1058', ['Run2015Elumi.txt'], ['composite']],
+    ['14216', '1056', ['HIRun2013lumi.txt'], ['hfoc']],
+    ['14218', '1057', ['Run2013Alumi.txt'], ['hfoc']],
+    ['14220', '1059', ['2016lumi.txt'], ['composite']],
+  ] as const)(
+    'looks up %s by full list recid and reuses the tables across pages',
+    async (recid, source, files, meters) => {
+      const { http } = installService([
+        ...files.map((file) =>
+          portalRoute(`/record/${source}/files/${file}`, () => completeTable()),
+        ),
+        ...routes({ specs: [{ recid, key: 'Cert.txt', periods: ['Run2012B'] }] }),
+      ]);
+      const response = await run({ recid, limit: 1 });
+      const data = success(response);
+      expect(data).not.toHaveProperty('selection');
+      expect(data.luminosity?.recid).toBe(source);
+      expect(data.luminosity?.tables.map((t) => t.luminometer)).toEqual(meters);
+      expect(data.luminosity?.tables.map((t) => t.file_key)).toEqual(files);
+      for (const file of files)
+        expect(textOf(response)).toContain(
+          `https://opendata.cern.ch/record/${source}/files/${file}`,
+        );
+      expect(data.luminosity?.tables[0]).toMatchObject({
+        runs_covered: 2,
+        runs_missing: [],
+        lumi_sections_covered: 111,
+        recorded_pb: 0.000018,
+        delivered_pb: 0.00002,
+      });
+      const next = success(await run({ recid, run_min: 190459 }));
+      expect(next.luminosity?.tables[0]).toMatchObject({ runs_covered: 1, recorded_pb: 0.000009 });
+      expect(requestsOf(http).filter((p) => p.startsWith(`/record/${source}/`))).toHaveLength(
+        files.length,
+      );
+      expect(requestsOf(http).filter((p) => p.startsWith(`/record/${recid}/`))).toHaveLength(2);
+    },
+  );
+
+  it('joins only retained runs before paging and renders independent amounts and coverage', async () => {
+    installService([
+      portalRoute(
+        '/record/1054/files/2012lumi_pxl.txt',
+        () =>
+          new Response(
+            tableBody(
+              [
+                [1000, 9, '2.001', '1.001'],
+                [1001, 11, '7', '6'],
+                [1002, 12, '0.07', '0.04'],
+              ],
+              'fb',
+            ),
+          ),
+      ),
+      portalRoute(
+        '/record/1054/files/2012lumi_hfoc.txt',
+        () => new Response(tableBody([[1000, 10, '2000000.002', '1000000.001']])),
+      ),
+      ...routes({
+        files: { 1002: syntheticRuns(3) },
+        records: {
+          6030: datasetLinkingLists(
+            '6030',
+            { abstract: ['1002'] },
+            { run_numbers: ['1000', '1002'] },
+          ),
+        },
+      }),
+    ]);
+    const response = await run({ recid: '6030', limit: 1 });
+    const data = success(response);
+    expect(data.luminosity).toEqual({
+      recid: '1054',
+      portal_url: 'https://opendata.cern.ch/record/1054',
+      tables: [
+        {
+          luminometer: 'pxl',
+          file_key: '2012lumi_pxl.txt',
+          https_url: 'https://opendata.cern.ch/record/1054/files/2012lumi_pxl.txt',
+          runs_covered: 2,
+          runs_missing: [],
+          lumi_sections_covered: 21,
+          recorded_pb: 1041,
+          delivered_pb: 2071,
+        },
+        {
+          luminometer: 'hfoc',
+          file_key: '2012lumi_hfoc.txt',
+          https_url: 'https://opendata.cern.ch/record/1054/files/2012lumi_hfoc.txt',
+          runs_covered: 1,
+          runs_missing: [1002],
+          lumi_sections_covered: 10,
+          recorded_pb: 1.000000001,
+          delivered_pb: 2.000000002,
+        },
+      ],
+    });
+    expect(data.notice).toContain('2012lumi_pxl.txt covers 21 of 22');
+    expect(data.notice).toContain('2012lumi_hfoc.txt covers 10 of 22');
+    expect(data.notice).toContain(separate);
+    expect(textOf(response, 1)).toContain(data.notice);
+    const text = textOf(response);
+    expect(text).toContain('**Record:** 1054 · https://opendata.cern.ch/record/1054');
+    expect(text).toContain('**pxl** · 2012lumi_pxl.txt');
+    expect(text).toContain('**Recorded (pb⁻¹):** 1041 · **Delivered (pb⁻¹):** 2071');
+    expect(text).toContain(
+      '**Runs covered:** 1 · **Lumi sections covered:** 10 · **Missing runs:** 1002',
+    );
+    expect(success(await run({ recid: '6030', limit: 2000 })).luminosity).toEqual(data.luminosity);
+  });
+
+  it('distinguishes a selection with no table rows from an empty selection', async () => {
+    const { http } = installService([
+      portalRoute(
+        '/record/1050/files/2010lumi.txt',
+        () => new Response(tableBody([[136035, 244, '165.605', '163.246']])),
+      ),
+      ...routes({ files: { 1000: { 136035: [[1, 257]], 142040: [[1, 341]] } } }),
+    ]);
+    const empty = success(await run({ recid: '1000', run_min: 142041 }));
+    expect(empty).not.toHaveProperty('luminosity');
+    expect(http.calls).toHaveLength(2);
+    const missing = await run({ recid: '1000', run_min: 142040 });
+    const table = success(missing).luminosity?.tables[0];
+    expect(table).toMatchObject({
+      runs_covered: 0,
+      runs_missing: [142040],
+      lumi_sections_covered: 0,
+    });
+    expect(table).not.toHaveProperty('recorded_pb');
+    expect(table).not.toHaveProperty('delivered_pb');
+    expect(textOf(missing)).toContain('**Recorded (pb⁻¹):** Not available');
+    expect(textOf(missing, 1)).toContain('0 of 341');
+    const incomplete = success(await run({ recid: '1000', run_max: 136035 }));
+    expect(incomplete.luminosity?.tables[0]?.runs_missing).toEqual([]);
+    expect(incomplete.notice).toContain('244 of 257');
+  });
+  it('rejects incompatible section counts and unreadable tables while keeping the selection', async () => {
+    installService([
+      portalRoute('/record/1054/files/2012lumi_pxl.txt', () => new Response('not a table')),
+      portalRoute(
+        '/record/1054/files/2012lumi_hfoc.txt',
+        () => new Response(tableBody([[190456, 111, '12', '10']])),
+      ),
+      ...routes(),
+    ]);
+    const response = await run({ recid: '1002' });
+    expect(success(response)).not.toHaveProperty('luminosity');
+    expect(success(response).runs).toHaveLength(2);
+    for (const meter of ['pxl', 'hfoc'])
+      expect(textOf(response, 1)).toContain(`Could not read 2012lumi_${meter}.txt`);
+  });
+
+  it('propagates cancellation during a table read', async () => {
+    const controller = new AbortController();
+    installService([
+      portalRoute('/record/1050/files/2010lumi.txt', () => {
+        controller.abort(new Error('cancelled'));
+        return new Response('not a table');
+      }),
+      ...routes(),
+    ]);
+    const result = await runToolContract(
+      getValidatedRuns,
+      { recid: '1000' },
+      { context: { signal: controller.signal } },
+    );
+    expect(errorOf(result).code).toBe(JsonRpcErrorCode.RequestCancelled);
+    expect(textOf(result)).toMatch(/cancel/i);
+  });
+
+  it.each([400, 401, 403, 404, 422, 429])(
+    'keeps runs and the other table after HTTP %i',
+    async (status) => {
+      const { http } = installService([
+        portalRoute('/record/1054/files/2012lumi_hfoc.txt', () => new Response('down', { status })),
+        ...routes(),
+      ]);
+      const response = await run({ recid: '1002' });
+      const result = success(response);
+      expect(result.runs).toHaveLength(2);
+      expect(result.luminosity?.tables.map((t) => t.luminometer)).toEqual(['pxl']);
+      expect(result.notice).toContain('Could not read 2012lumi_hfoc.txt');
+      expect(textOf(response, 1)).toContain(result.notice);
+      expect(requestsOf(http).filter((p) => p.endsWith('hfoc.txt'))).toHaveLength(1);
+    },
+  );
+});
+
 describe('cern_opendata_get_validated_runs upstream failures', () => {
   beforeEach(() => {
     vi.useFakeTimers();
@@ -1995,6 +2337,84 @@ describe('cern_opendata_get_validated_runs upstream failures', () => {
     if (!outcome.ok) throw outcome.error;
     return outcome.value;
   };
+
+  it('shares the remaining deadline with a stalled luminosity table and preserves the other one', async () => {
+    const clock = fakeClock();
+    let aborted = false;
+    installService(
+      [
+        portalRoute(/^\/record\/1002\/files\//, () => {
+          clock.advance(49_500);
+          return jsonResponse(RUN_LIST_BODY);
+        }),
+        portalRoute(
+          '/record/1054/files/2012lumi_pxl.txt',
+          (request) =>
+            new Promise<Response>((_, reject) => {
+              request.signal.addEventListener(
+                'abort',
+                () => {
+                  aborted = true;
+                  reject(request.signal.reason);
+                },
+                { once: true },
+              );
+            }),
+        ),
+        ...routes(),
+      ],
+      { now: clock.now },
+    );
+    const outcome = await settle(() => run({ recid: '1002' }), 501);
+    if (!outcome.ok) throw outcome.error;
+    const result = success(outcome.value);
+    expect(aborted).toBe(true);
+    expect(result.runs).toHaveLength(2);
+    expect(result.luminosity?.tables.map((t) => t.luminometer)).toEqual(['hfoc']);
+    expect(result.notice).toContain('Could not read 2012lumi_pxl.txt');
+  });
+
+  it('does not spend another request on a missing luminosity file in the same rate window', async () => {
+    const clock = fakeClock();
+    let reads = 0;
+    installService(
+      [
+        portalRoute('/record/1054/files/2012lumi_pxl.txt', () =>
+          ++reads === 1 ? new Response(null, { status: 404 }) : completeTable(),
+        ),
+        ...routes(),
+      ],
+      { now: clock.now },
+    );
+    for (let i = 0; i < 3; i++) {
+      const data = success(await run({ recid: '1002' }));
+      expect(data.runs).toHaveLength(2);
+      expect(data.luminosity?.tables.map((t) => t.luminometer)).toEqual(['hfoc']);
+      expect(data.notice).toContain('Could not read 2012lumi_pxl.txt');
+    }
+    expect(reads).toBe(1);
+    clock.advance(60_000);
+    const restored = success(await run({ recid: '1002' }));
+    expect(restored.luminosity?.tables.map((t) => t.luminometer)).toEqual(['pxl', 'hfoc']);
+    expect(reads).toBe(2);
+  });
+
+  it('retries transient table failures and only caches successes', async () => {
+    let attempts = 0;
+    installService([
+      portalRoute('/record/1050/files/2010lumi.txt', () =>
+        ++attempts <= 3 ? new Response('down', { status: 503 }) : completeTable(),
+      ),
+      ...routes(),
+    ]);
+    const degraded = success(await settled({ recid: '1000' }));
+    expect(degraded).not.toHaveProperty('luminosity');
+    expect(degraded.notice).toContain('Could not read 2010lumi.txt');
+    expect(attempts).toBe(3);
+    for (const limit of [1, 2])
+      expect(success(await settled({ recid: '1000', limit })).luminosity?.recid).toBe('1050');
+    expect(attempts).toBe(4);
+  });
 
   /** A service whose collection, record and file legs each answer as given (healthy by default). */
   const legs = (answers: {
@@ -2017,6 +2437,7 @@ describe('cern_opendata_get_validated_runs upstream failures', () => {
           query: (p) => p.get('q')?.startsWith('recid:') === true,
         },
       ),
+      portalRoute(/^\/record\/1054\/files\//, () => completeTable()),
       portalRoute(
         /^\/record\/\d+\/files\/.+$/,
         answers.file ?? (() => jsonResponse(RUN_LIST_BODY)),
@@ -2047,11 +2468,12 @@ describe('cern_opendata_get_validated_runs upstream failures', () => {
 
   it('sheds the 51st request inside a minute as rate_limited before any request', async () => {
     const { http } = legs({});
-    // The first call reads the collection (cached) and one list file; each later call reads one file.
-    for (let n = 0; n < 49; n++) {
+    // First call reads the collection, list and two luminosity tables. Only the list repeats.
+    for (let n = 0; n < 47; n++) {
       expect((await run({ recid: '1002' })).isError, `call ${n}`).toBeFalsy();
     }
     expect(http.calls).toHaveLength(50);
+    expect(requestsOf(http).filter((p) => p.startsWith('/record/1002/files/'))).toHaveLength(47);
     const outcome = await settle(() => run({ recid: '1002' }), 100);
     if (!outcome.ok) throw outcome.error;
     expect(errorOf(outcome.value).code).toBe(JsonRpcErrorCode.RateLimited);
@@ -2074,7 +2496,8 @@ describe('cern_opendata_get_validated_runs upstream failures', () => {
     });
     const result = await settled({ recid: '1002' });
     expect(result.isError).toBeFalsy();
-    expect(http.calls).toHaveLength(3);
+    expect(http.calls).toHaveLength(5);
+    expect(requestsOf(http).filter((p) => p.startsWith('/record/1002/files/'))).toHaveLength(2);
   });
 
   it('maps an HTML body on the collection to upstream_unreadable, retried, with the declared recovery', async () => {
@@ -2294,11 +2717,11 @@ describe('cern_opendata_get_validated_runs format', () => {
     expect(at).toBeGreaterThan(0);
     expect(lines[at - 1]).toBe('**Whole list:** 10 runs, 145 luminosity sections, runs 1000–1009');
     expect(lines[at + 1]).toBe(
-      '**Inside run bounds:** 4 runs, 58 luminosity sections, runs 1003–1006',
+      '**Selected inside run bounds:** 3 runs, 43 luminosity sections, runs 1003–1006',
     );
     const selection = success(response).selection;
     expect(lines[at + 1]).toBe(
-      `**Inside run bounds:** ${selection?.run_count} runs, ${selection?.lumi_section_count} luminosity sections, runs ${selection?.first_run}–${selection?.last_run}`,
+      `**Selected inside run bounds:** ${selection?.run_count} runs, ${selection?.lumi_section_count} luminosity sections, runs ${selection?.first_run}–${selection?.last_run}`,
     );
   });
 
