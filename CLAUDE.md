@@ -2,9 +2,9 @@
 
 **Server:** cern-opendata-mcp-server
 **Version:** 0.5.2
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
-**Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
+**Engines:** Bun ≥1.5.0, Node ≥24.0.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.6.0
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -23,11 +23,12 @@ Seven read-only tools and one declared record resource over the CERN Open Data P
 | `GET /api/records/{recid}` (full record with its file manifest; 32 MiB ceiling, attempt cut only at the call's deadline, cached) | `cern_opendata_list_files` (record scope, and index scope on a cached manifest) |
 | `GET /record/{recid}/file_index/{key}` (one file index; 8 MiB ceiling, cached) | `cern_opendata_list_files` (index scope without a cached manifest, beside the record's `q=recid:` search) |
 | `GET /api/docs/{slug}` | `cern_opendata_get_analysis_env` (guide sections) |
-| `GET /record/{recid}/files/{key}` | `cern_opendata_get_validated_runs` (the good-run list file) |
+| `GET /record/{recid}/files/{key}` | `cern_opendata_get_validated_runs` (certification JSON and CMS luminosity tables) |
+| `GET /eos/opendata/…` | `cern_opendata_get_records` (linked JSON variable dictionary with `variable_query`) |
 
 `cern_opendata_list_reference` serves static tables from `vocabulary.ts` and makes no upstream call.
 
-`CernOpenDataService` (`src/services/cern-opendata/cern-opendata-service.ts`) owns every upstream request: one pacer (50 requests a minute, 4 concurrent, a cooldown after a 429), a header gate on `x-ratelimit-remaining`, `withRetry` (2 retries) inside a 50 s budget per tool call from `startBudget()`, a per-route accept-list with byte ceilings and a 30 s cap on response headers and a 10 s cap on a body that stops arriving (a body that keeps arriving runs to the call's deadline, and the record GET has neither cap), and 15-minute caches: the hits `lookup()` resolved (an LRU charged by bytes, capped at 8 MiB, shared by `cern_opendata_get_records` and the record resource), compact file manifests (an LRU of 8), file indexes read on their own and their record heads (LRUs of 16), and the validated-run collection. `docs/design.md` § Services is the full contract.
+`CernOpenDataService` (`src/services/cern-opendata/cern-opendata-service.ts`) owns every upstream request: one pacer (50 requests a minute, 4 concurrent, a cooldown after a 429), a header gate on `x-ratelimit-remaining`, `withRetry` (2 retries) inside a 50 s budget per tool call from `startBudget()`, a per-route accept-list with byte ceilings and a 30 s cap on response headers and a 10 s cap on a body that stops arriving (a body that keeps arriving runs to the call's deadline, and the record GET has neither cap), and 15-minute caches: the hits `lookup()` resolved (an LRU charged by bytes, capped at 8 MiB, shared by `cern_opendata_get_records` and the record resource), compact file manifests (an LRU of 8), file indexes read on their own and their record heads (LRUs of 16), the validated-run collection, versioned certification files (2 MiB), luminosity tables (2 MiB) and branch dictionaries (8 MiB). Shared file loads have one cancellation signal per reader. `docs/design.md` § Services is the full contract.
 
 Conventions every definition follows:
 
@@ -98,6 +99,7 @@ export const getRecords = tool('cern_opendata_get_records', {
       .meta({ get description() { return `Identifiers to resolve: up to ${idsCeiling()}, of which the first 20 distinct are looked up and the rest returned under deferred. …`; } }),
     body_offset: blankAsUnset(z.number().int().min(0).default(0)).describe('With exactly one documentation or news id: where its body slice starts …'),
     include_scripts: …, // Opt in to verbatim production scripts from methodology steps.
+    variable_query: …, variable_offset: …, variable_limit: …, // Search one record’s dictionary.
   }),
   output: z.object({
     records: z.array(RecordSchema).describe('Resolved records, in the order of their first matching input.'),
@@ -105,9 +107,10 @@ export const getRecords = tool('cern_opendata_get_records', {
       .describe('Identifiers that resolved to no record; empty when every id resolved.'),
     deferred: z.array(z.string()…).describe('Ids past the first 20, in input order, not looked up. Pass as ids to fetch them; empty when none.'),
   }),
-  enrichment: { notice: z.string().optional().describe('Caveats about the returned records, …') },
+  enrichment: { next_offset: z.number().optional().describe('Next variable_offset when more matches remain.'), notice: z.string().optional().describe('Caveats about the returned records, …') },
   errors: [
     { reason: 'invalid_body_offset', code: JsonRpcErrorCode.ValidationError, severity: 'notice', when: '…', recovery: '…' },
+    { reason: 'invalid_variable_query', code: JsonRpcErrorCode.ValidationError, severity: 'notice', when: '…', recovery: '…' },
     { reason: 'rate_limited', code: JsonRpcErrorCode.RateLimited, retryable: true, thrownBy: 'service',
       when: 'The portal answered 429, a rate limit prevented a timely start, or the wait for a request slot expired. data.retryAfter is set.',
       recovery: 'Wait the retryAfter seconds given in this error …, then call cern_opendata_get_records again with the same arguments.' },
@@ -116,16 +119,20 @@ export const getRecords = tool('cern_opendata_get_records', {
 
   async handler(input, ctx) {
     if (input.body_offset > 0 && input.ids.length > 1) throw ctx.fail('invalid_body_offset', `body_offset … takes exactly one id …`);
+    if (input.variable_query && input.ids.length > 1) throw ctx.fail('invalid_variable_query', 'variable_query requires exactly one id.');
     // The first 20 ids are looked up; the rest go to `deferred` unread, never classified or cached.
     const lookedUp = input.ids.slice(0, LOOKUP_CAP);
     const unread = input.ids.slice(LOOKUP_CAP);
     const classified = lookedUp.map(classifyIdentifier);
     const service = getCernOpenDataService();
-    const { matches, missing } = await service.lookup(classified, service.startBudget(), ctx);
+    const budget = service.startBudget();
+    const { matches, missing } = await service.lookup(classified, budget, ctx);
     const resolved = matches.map((match) => toRecord(match.hit, match.matchedInputs, input.body_offset, input.include_scripts));
     // … invalid_body_offset when the one record has no body or the offset is past body_length
     const missingOut = missing.map((id) => ({ input: id.input, interpreted_as: id.kind, guidance: missingGuidance(id) }));
-    const notice = responseNotice(resolved, unread.length);
+    const notices = [responseNotice(resolved, unread.length)];
+    // … page inline variables or read a linked dictionary with the same budget, then compose notices.
+    const notice = composeNotice(notices);
     if (notice) ctx.enrich.notice(notice);
     return { records: resolved, missing: missingOut, deferred: unread };
   },
@@ -288,17 +295,21 @@ src/
       cern-opendata-service.ts            # Portal client: pacer, retry, budget, accept-list, byte ceilings, caches
       guide-markdown.ts                   # Guide body line scans: fenced code, reference definitions, bracketed labels
       identifiers.ts                      # Recid spelling reduction, get_records id classification
+      luminosity-table.ts                 # Per-run CMS table parser and unit conversion scale
       normalize.ts                        # Hits and records to output shapes, license, citation
       production-metadata.ts              # Ordered production steps and cross-section projection
-      query-syntax.ts                     # Search query delimiter scan (refused before sending)
+      query-syntax.ts                     # Search punctuation, delimiters and title clauses
       text.ts                             # HTML to text, inline neutralization, fences, URL printing
       trigger-parse.ts                    # Trigger path abstract parser
+      typography.ts                       # Typographic dash normalization
+      variable-dictionary.ts              # NanoAOD trees, branches and collection hints
       vocabulary.ts                       # Canonical filter tables, reference topics
       types.ts                            # Raw and domain types
   mcp-server/
     record-schema.ts                      # RecordSchema shared by get_records and the record resource
     tools/
       inputs.ts                           # blankAsUnset, listInput, vocabularyListInput, requiredListInput, recidInput
+      cms-luminosity.ts                   # Join selected runs to independent luminosity tables
       enrichment.ts                       # listEnrichment, start/finishListEnrichment, composeNotice
       render-production-metadata.ts       # Production step table, scripts and cross-section text
       definitions/

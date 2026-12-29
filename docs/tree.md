@@ -1,6 +1,6 @@
 # cern-opendata-mcp-server - Directory Structure
 
-Generated on: 2026-12-17 18:23:28
+Generated on: 2026-12-29 04:03:21
 
 ```text
 cern-opendata-mcp-server/
@@ -136,7 +136,6 @@ cern-opendata-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -160,6 +159,7 @@ cern-opendata-mcp-server/
 │   │   │   │   ├── list-reference.tool.ts
 │   │   │   │   ├── search-records.tool.ts
 │   │   │   │   └── search-trigger-paths.tool.ts
+│   │   │   ├── cms-luminosity.ts
 │   │   │   ├── enrichment.ts
 │   │   │   ├── inputs.ts
 │   │   │   └── render-production-metadata.ts
@@ -169,12 +169,15 @@ cern-opendata-mcp-server/
 │   │       ├── cern-opendata-service.ts
 │   │       ├── guide-markdown.ts
 │   │       ├── identifiers.ts
+│   │       ├── luminosity-table.ts
 │   │       ├── normalize.ts
 │   │       ├── production-metadata.ts
 │   │       ├── query-syntax.ts
 │   │       ├── text.ts
 │   │       ├── trigger-parse.ts
 │   │       ├── types.ts
+│   │       ├── typography.ts
+│   │       ├── variable-dictionary.ts
 │   │       └── vocabulary.ts
 │   └── index.ts
 ├── tests/
@@ -195,6 +198,8 @@ cern-opendata-mcp-server/
 │   │   └── cern-opendata/
 │   │       ├── guide-markdown.test.ts
 │   │       ├── identifiers.test.ts
+│   │       ├── luminosity-table.test.ts
+│   │       ├── metadata-files.test.ts
 │   │       ├── normalize.test.ts
 │   │       ├── query-syntax.test.ts
 │   │       ├── service-accessor.test.ts
@@ -202,6 +207,7 @@ cern-opendata-mcp-server/
 │   │       ├── service-methods.test.ts
 │   │       ├── text.test.ts
 │   │       ├── trigger-parse.test.ts
+│   │       ├── variable-dictionary.test.ts
 │   │       └── vocabulary.test.ts
 │   ├── shared/
 │   │   └── inputs.test.ts
@@ -216,6 +222,7 @@ cern-opendata-mcp-server/
 │       ├── list-files.tool.test.ts
 │       ├── list-reference.tool.test.ts
 │       ├── record-production-metadata.test.ts
+│       ├── run-period-spelling.test.ts
 │       ├── search-records.tool.test.ts
 │       ├── search-trigger-paths.tool.test.ts
 │       └── upstream-failures.test.ts
