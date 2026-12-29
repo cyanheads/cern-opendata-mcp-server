@@ -1221,6 +1221,57 @@ describe('cern_opendata_get_analysis_env reference definitions', () => {
 });
 
 describe('cern_opendata_get_analysis_env notices', () => {
+  it('keeps usage links in order without looking them up or treating them as environments', async () => {
+    const links = [
+      { description: 'ATLAS Open Data Website', url: 'https://opendata.atlas.cern' },
+      { description: 'Software Tutorial', url: 'https://atlas-software.docs.cern.ch/analysis/' },
+    ];
+    const { http } = serve({ records: { '80016': withLinks('80016', [{}, ...links]) } });
+    const reply = await run({ recid: '80016' });
+    const result = success(reply);
+    expect(result.other_links).toEqual(links);
+    expect(result.environment_records).toEqual([]);
+    expect(result.notice).toContain('cern_opendata_search_records');
+    expect(textOf(reply)).toContain('Software Tutorial');
+    expect(paths(http)).toEqual(['/api/records/', '/api/records/']);
+    for (const surface of [result.notice, textOf(reply, 1)]) {
+      expect(surface).toMatch(
+        /other_links \(2\).*ATLAS Open Data Website.*cern_opendata_search_records/,
+      );
+    }
+  });
+
+  it.each([undefined, '  '])('uses the first usage URL for description %s', async (description) => {
+    const first = { url: '/research', ...(description === undefined ? {} : { description }) };
+    serve({ records: { '80016': withLinks('80016', [first]) } });
+    const reply = await run({ recid: '80016' });
+    for (const surface of [success(reply).notice, textOf(reply, 1)]) {
+      expect(surface).toContain('other_links (1)');
+      expect(surface).toContain('https://opendata.cern.ch/research');
+    }
+  });
+
+  it('neutralizes the first usage label in the notice only', async () => {
+    const description = 'Tutorial\n# [setup](https://example.org)';
+    const links = [{ description, url: 'https://example.org' }];
+    serve({ records: { '80016': withLinks('80016', links) } });
+    const reply = await run({ recid: '80016' });
+    expect(success(reply).other_links).toEqual(links);
+    for (const surface of [success(reply).notice, textOf(reply, 1)]) {
+      expect(surface).toContain('Tutorial');
+      expect(surface).not.toContain('[setup](');
+      expect(surface).not.toContain('\n#');
+    }
+  });
+
+  it('does not suggest the first usage link when software is already linked', async () => {
+    const links = [{ description: 'Website', url: 'https://example.org' }];
+    serve({ records: { '80016': withLinks('80016', links) }, linked: linkedHits(softwareHit) });
+    const result = success(await run({ recid: '80016' }));
+    expect(result.other_links).toEqual(links);
+    expect(result.notice).toBeUndefined();
+  });
+
   it('names an empty environment: no system_details, no linked records, no guides', async () => {
     const bare = hit('9120', {
       recid: '9120',

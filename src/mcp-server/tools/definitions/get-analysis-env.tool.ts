@@ -425,7 +425,7 @@ export const getAnalysisEnv = tool('cern_opendata_get_analysis_env', {
       .string()
       .optional()
       .describe(
-        'Gaps and next steps: empty environment, unread or excess linked records, unfetched/missing/cut guides or unmatched guide anchors; absent when none.',
+        'Gaps and next steps (absent when none), including usage links for an empty environment, unread or excess linked records, unfetched/missing/cut guides or unmatched guide anchors.',
       ),
   },
   errors: [
@@ -621,8 +621,11 @@ export const getAnalysisEnv = tool('cern_opendata_get_analysis_env', {
     }
 
     if (!details && linkedHits.length === 0 && guides.length === 0 && !degraded) {
+      const first = otherLinks[0];
       fragments.unshift(
-        "This record lists no software environment, and no environment or software record links to it; call cern_opendata_search_records with type Environment and the record's experiment to browse environments.",
+        first
+          ? `This record lists no software environment, and no environment or software record links to it. Check its usage links in other_links (${otherLinks.length}) first, starting with "${noticeValue(first.description ?? first.url)}". To browse environments, call cern_opendata_search_records with type Environment and the record's experiment.`
+          : "This record lists no software environment, and no environment or software record links to it; call cern_opendata_search_records with type Environment and the record's experiment to browse environments.",
       );
     }
     if (linkedTotal > LINKED_CAP) {
