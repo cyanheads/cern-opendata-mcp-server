@@ -412,6 +412,93 @@ describe('cern_opendata_search_records on the wire', () => {
     expect(params.get('sort')).toBe('bestmatch');
   });
 
+  it.each([
+    ['“good runs”', '"good runs"'],
+    ['„top quark“', '"top quark"'],
+    ['‟Drell–Yan” AND “good runs”', '"Drell-Yan" AND "good runs"'],
+    ['“good runs"', '"good runs"'],
+    ['"good runs”', '"good runs"'],
+    ['title.tokens:“Higgs boson”', 'title.tokens:"Higgs boson"'],
+    ['title:“Drell–Yan” Drell–Yan', 'title:"Drell–Yan" Drell-Yan'],
+    ['(μ–μ OR Pb−Pb)', '(μ-μ OR Pb-Pb)'],
+  ])('sends and echoes pasted query %s', async (query, sent) => {
+    const { http } = serve(emptySearchBody);
+    const result = await run({ query });
+    expect(success(result).applied_filters.query).toBe(sent);
+    expect(paramsOf(http).get('q')).toBe(sent);
+    expect(textOf(result, 1)).toContain(sent);
+  });
+
+  it.each([
+    'CMS – luminosity –x CMS - luminosity',
+    'title:*–*',
+    'title:(A–B OR (C–D))',
+    'title: A–B',
+    'title:"A–B"',
+    '"A–B and “nested quotes”"',
+    'x\\–y \\“μ\\”',
+    '[a–b TO c–d]',
+    '“unfinished',
+    '“unfinished AND "good runs"',
+    'unfinished” AND "good runs"',
+    'unfinished”',
+    'CMS OR *–*',
+  ])('leaves literal punctuation and operators intact in %s', async (query) => {
+    const { http } = serve(emptySearchBody);
+    const result = await run({ query });
+    expect(success(result).applied_filters.query).toBe(query);
+    expect(paramsOf(http).get('q')).toBe(query);
+  });
+
+  it('preserves literal punctuation beside another pasted phrase', async () => {
+    const { http } = serve(emptySearchBody);
+    await run({ query: '“unfinished AND “good runs”' });
+    expect(paramsOf(http).get('q')).toBe('“unfinished AND "good runs"');
+  });
+
+  it('normalizes before delimiter validation and preserves original error positions', async () => {
+    const { http } = serve(emptySearchBody);
+    const result = await run({ query: '“a (” ]' });
+    expect(errorOf(result).data).toMatchObject({
+      reason: 'invalid_query',
+      position: 7,
+      character: ']',
+    });
+    expect(textOf(result)).toContain('invalid_query');
+    expect(http.calls).toHaveLength(0);
+  });
+
+  it('expands pasted vocabulary aliases without rewriting unknown or exact values', async () => {
+    const { http } = serve(emptySearchBody);
+    const result = await run({
+      collision_type: '["Pb–Pb","PbPb"]',
+      category: 'Heavy–Ion Physics,New–Value',
+      keywords: 'Drell–Yan',
+      collection: 'CMS–Validated–Runs',
+    });
+    const params = paramsOf(http);
+    expect(params.getAll('collision_type')).toEqual(['PbPb', 'Pb-Pb']);
+    expect(params.getAll('category')).toEqual([
+      'Heavy-Ion Physics',
+      ' Heavy-Ion Physics',
+      'New–Value',
+    ]);
+    expect(params.get('keywords')).toBe('Drell–Yan');
+    expect(params.get('collections')).toBe('CMS–Validated–Runs');
+    expect(success(result).applied_filters.unrecognized_values).toEqual([
+      { param: 'category', value: 'New–Value' },
+    ]);
+    for (const term of [
+      'Pb-Pb',
+      'Heavy-Ion Physics',
+      'New–Value',
+      'Drell–Yan',
+      'CMS–Validated–Runs',
+    ]) {
+      expect(textOf(result, 1)).toContain(term);
+    }
+  });
+
   it('sends every filter under its portal name, repeating list values', async () => {
     const { http } = serve(emptySearchBody);
     await run({
@@ -1010,6 +1097,39 @@ describe('cern_opendata_search_records enrichment', () => {
       'The facet counts in this response show what each filter would match with the other filters applied; relax the filter whose facet lists the alternatives and call cern_opendata_search_records again. ' +
         'To see what the query matches without filters, call cern_opendata_search_records with the query alone, or with broader terms.',
     );
+  });
+
+  it.each(['title:"Higgs boson"', '(+title:CMS* OR title.tokens:foo)', 'title:“good runs”'])(
+    'suggests analyzed titles only for a zero-hit title clause in %s',
+    async (query) => {
+      serve(emptySearchBody);
+      const result = await run({ query, experiment: 'CMS' });
+      expect(searchRecords.input.shape.query.description).toContain('title.tokens:"…"');
+      for (const surface of [success(result).notice, textOf(result, 1)]) {
+        expect(surface).toContain('title.tokens:');
+        expect(surface).toContain('facet counts');
+      }
+    },
+  );
+
+  it.each([
+    '"title:Higgs boson"',
+    'title\\:Higgs',
+    'title.tokens:muon',
+    'subtitle:Higgs',
+    'a.title:x',
+    '[title:a TO z]',
+    'foo\\ title:x',
+  ])('does not suggest analyzed titles for %s', async (query) => {
+    serve(emptySearchBody);
+    expect(success(await run({ query })).notice).not.toContain('title.tokens:');
+  });
+
+  it('does not suggest analyzed titles past the last page', async () => {
+    serve(searchBody([], { total: 1 }));
+    const result = success(await run({ query: 'title:CMS*', page: 2 }));
+    expect(result.notice).toContain('past the last page');
+    expect(result.notice).not.toContain('title.tokens:');
   });
 
   it('zero-result page treats an explicit type as a filter', async () => {

@@ -68,6 +68,23 @@ describe('reduceRecidSpelling', () => {
 });
 
 describe('classifyIdentifier', () => {
+  it.each([
+    ['recid: ATLAS–0160006', 'recid', 'atlas-160006'],
+    ['https://opendata.cern.ch/record/atlas‑160006', 'recid', 'atlas-160006'],
+    ['https://opendata.cern.ch/record/atlas%E2%80%91160006', 'recid', 'atlas-160006'],
+    ['https://opendata.cern.ch/docs/cms%E2%80%94guide', 'doc_slug', 'cms-guide'],
+    ['https://doi.org/10.7483/ABC−xyz', 'doi', '10.7483/ABC-xyz'],
+    ['https://opendata.cern.ch/docs/CMS‒guide―docker', 'doc_slug', 'cms-guide-docker'],
+    [
+      'DoubleMuParked/Run2012B–22Jan2013–v1/AOD',
+      'cms_dataset_path',
+      '/DoubleMuParked/Run2012B-22Jan2013-v1/AOD',
+    ],
+    ['bad–token!', 'unrecognized', 'bad–token!'],
+  ])('keeps original punctuation while classifying %s', (input, kind, value) => {
+    expect(classifyIdentifier(input)).toEqual({ input, kind, value });
+  });
+
   it('classifies recid spellings and keeps the input as given', () => {
     expect(classifyIdentifier('  recid:6004 ')).toEqual({
       input: '  recid:6004 ',

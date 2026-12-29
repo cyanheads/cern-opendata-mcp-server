@@ -6,6 +6,8 @@
  * @module services/cern-opendata/identifiers
  */
 
+import { normalizeDashes } from './typography.js';
+
 /** The identifier forms a lookup can resolve. */
 export type IdentifierKind = 'recid' | 'doi' | 'cms_dataset_path' | 'doc_slug';
 
@@ -37,6 +39,11 @@ const DOI_PREFIX = /^(?:doi:\s*|https?:\/\/(?:dx\.)?doi\.org\/)/i;
 const DOC_URL = /^https?:\/\/opendata\.cern\.ch\/docs\/([^/?#]+)\/?(?:[?#].*)?$/i;
 const URL_SCHEME = /^[a-z][a-z0-9+.-]*:/i;
 
+/** Resource URI captures retain UTF-8 escapes. Decode only the accepted dash spellings. */
+function normalizeUriDashes(value: string): string {
+  return value.replace(/%e2%(?:80%9[0-5]|88%92)/gi, '-');
+}
+
 /** Parse the possible legacy numeric alias behind a normalized prefixed recid. */
 export function recidAlias(recid: string): { experiment: string; recid: string } | undefined {
   const parts = /^([a-z]{1,16})-(\d+)$/.exec(recid);
@@ -55,7 +62,7 @@ export function recidAlias(recid: string): { experiment: string; recid: string }
  * result is not validated.
  */
 export function reduceRecidSpelling(raw: string): string {
-  const trimmed = raw.trim().replace(RECID_PREFIX, '');
+  const trimmed = normalizeUriDashes(raw.trim().replace(RECID_PREFIX, ''));
   const reduced = RECORD_URL.exec(trimmed)?.[1] ?? trimmed;
   const parts = RECID_SPELLING.exec(reduced);
   if (!parts) return reduced;
@@ -66,7 +73,7 @@ export function reduceRecidSpelling(raw: string): string {
 
 /** Classify one id: recid, then DOI, then CMS dataset path, then doc slug. */
 export function classifyIdentifier(input: string): ClassifiedId {
-  const trimmed = input.trim();
+  const trimmed = normalizeDashes(input.trim());
 
   const recid = reduceRecidSpelling(trimmed);
   if (RECID_PATTERN.test(recid)) return { input, kind: 'recid', value: recid };
@@ -78,12 +85,12 @@ export function classifyIdentifier(input: string): ClassifiedId {
     return { input, kind: 'cms_dataset_path', value: trimmed };
   }
 
-  const slug = (DOC_URL.exec(trimmed)?.[1] ?? trimmed).toLowerCase();
+  const slug = normalizeUriDashes(DOC_URL.exec(trimmed)?.[1] ?? trimmed).toLowerCase();
   if (DOC_SLUG_PATTERN.test(slug)) return { input, kind: 'doc_slug', value: slug };
 
   if (!URL_SCHEME.test(trimmed) && CMS_DATASET_PATH_PATTERN.test(`/${trimmed}`)) {
     return { input, kind: 'cms_dataset_path', value: `/${trimmed}` };
   }
 
-  return { input, kind: 'unrecognized', value: trimmed };
+  return { input, kind: 'unrecognized', value: input.trim() };
 }

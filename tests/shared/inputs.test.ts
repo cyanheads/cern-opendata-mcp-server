@@ -481,6 +481,20 @@ describe('a JSON-stringified list', () => {
 describe('recidInput', () => {
   const recid = recidInput();
 
+  it.each([...'‐‑‒–—―−'])('accepts %s in a prefixed recid before validation', (dash) => {
+    expect(recid.parse(`atlas${encodeURIComponent(dash)}160006`)).toBe('atlas-160006');
+    expect(recid.parse(`ATLAS${dash}0160006`)).toBe('atlas-160006');
+    expect(recid.safeParse(`ATLAS${dash}000`).success).toBe(false);
+  });
+
+  it('bounds encoded URI input with incomplete escapes', cpuTimingOptions, () => {
+    expectLinearGrowth(
+      (n) => '%E2%80%9'.repeat(n / 8),
+      (raw) => recid.safeParse(raw),
+      { maxMs: 150 },
+    );
+  });
+
   it.each([
     ['6004', '6004'],
     [' 6004 ', '6004'],

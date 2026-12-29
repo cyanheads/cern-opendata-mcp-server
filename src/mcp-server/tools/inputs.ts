@@ -10,6 +10,7 @@
 import { z } from '@cyanheads/mcp-ts-core';
 import { getServerConfig } from '@/config/server-config.js';
 import { reduceRecidSpelling } from '@/services/cern-opendata/identifiers.js';
+import { normalizeDashes } from '@/services/cern-opendata/typography.js';
 import {
   canonicalize,
   isGlossaryType,
@@ -269,7 +270,7 @@ export function vocabularyListInput(param: VocabularyParam, max: number) {
  */
 export function recidInput() {
   return z.preprocess(
-    (value) => (typeof value === 'string' ? reduceRecidSpelling(value) : value),
+    (value) => (typeof value === 'string' ? reduceRecidSpelling(normalizeDashes(value)) : value),
     z
       .string()
       .regex(

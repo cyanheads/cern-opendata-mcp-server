@@ -18,7 +18,7 @@ import {
   SPELLING_EXPANSIONS,
   type VocabularyParam,
 } from '@/services/cern-opendata/vocabulary.js';
-import { expectLinearTime } from '../../fixtures/cpu-time.js';
+import { cpuTimingOptions, expectLinearTime } from '../../fixtures/cpu-time.js';
 
 const MEGABYTE_SIZES = [62_500, 250_000, 1_000_000] as const;
 
@@ -43,6 +43,11 @@ describe('canonicalize', () => {
     ['collision_type', 'pbpb', 'PbPb'],
     ['collision_type', 'PP', 'pp'],
     ['collision_type', 'e+E-', 'e+e-'],
+    ['collision_type', 'e+E−', 'e+e-'],
+    ['availability', 'ON—DEMAND', 'ondemand'],
+    ['collision_energy', '89–94 GeV', '89-94 GeV'],
+    ['category', 'standard model physics / Drell‑Yan', 'Standard Model Physics::Drell-Yan'],
+    ['file_type', 'GEN‐SIM', 'gen-sim'],
     ['file_type', 'NANOAOD', 'nanoaod'],
     ['file_type', 'nanoaod', 'nanoaod'],
     ['file_type', 'daod_physlite', 'DAOD_PHYSLITE'],
@@ -92,31 +97,39 @@ describe('canonicalize', () => {
     expect(canonicalize('collision_energy', '14 TeV')).toBe('14 TeV');
   });
 
-  it('normalizes a type separator in linear time, however much whitespace surrounds it', () => {
-    const make = (n: number) => {
-      const spaces = ' '.repeat(n);
-      return [`a${spaces}b`, `dataset${spaces}/ collision`] as const;
-    };
-    const [plain, paired] = make(1_000_000);
-    expect(canonicalize('type', plain)).toBe(plain);
-    expect(canonicalize('type', paired)).toBe('Dataset::Collision');
-    expectLinearTime(make, (values) => values.map((value) => canonicalize('type', value)), {
-      sizes: MEGABYTE_SIZES,
-      maxMs: 250,
-    });
-  });
+  it(
+    'normalizes a type separator in linear time, however much whitespace surrounds it',
+    cpuTimingOptions,
+    () => {
+      const make = (n: number) => {
+        const spaces = ' '.repeat(n);
+        return [`a${spaces}b`, `dataset${spaces}/ collision`] as const;
+      };
+      const [plain, paired] = make(1_000_000);
+      expect(canonicalize('type', plain)).toBe(plain);
+      expect(canonicalize('type', paired)).toBe('Dataset::Collision');
+      expectLinearTime(make, (values) => values.map((value) => canonicalize('type', value)), {
+        sizes: MEGABYTE_SIZES,
+        maxMs: 250,
+      });
+    },
+  );
 
-  it('normalizes a category separator in linear time, however much whitespace surrounds it', () => {
-    const make = (n: number) => {
-      const spaces = ' '.repeat(n);
-      return `higgs physics${spaces}/${spaces}standard model`;
-    };
-    expect(canonicalize('category', make(1_000_000))).toBe('Higgs Physics::Standard Model');
-    expectLinearTime(make, (value) => canonicalize('category', value), {
-      sizes: MEGABYTE_SIZES,
-      maxMs: 250,
-    });
-  });
+  it(
+    'normalizes a category separator in linear time, however much whitespace surrounds it',
+    cpuTimingOptions,
+    () => {
+      const make = (n: number) => {
+        const spaces = ' '.repeat(n);
+        return `higgs physics${spaces}/${spaces}standard model`;
+      };
+      expect(canonicalize('category', make(1_000_000))).toBe('Higgs Physics::Standard Model');
+      expectLinearTime(make, (value) => canonicalize('category', value), {
+        sizes: MEGABYTE_SIZES,
+        maxMs: 250,
+      });
+    },
+  );
 
   it('normalizes the separator only for paired parameters', () => {
     expect(canonicalize('stripping_stream', 'dimuon/ew')).toBe('dimuon/ew');
@@ -336,6 +349,7 @@ describe('REFERENCE_TABLES', () => {
     const period = tableOf('identifiers').entries.find((entry) => entry.value === 'run period');
     for (const text of [period?.meaning, tableOf('run_periods').summary]) {
       expect(text).toContain('case, whitespace, hyphens and underscores');
+      expect(text).toContain('typographic dashes');
     }
   });
 

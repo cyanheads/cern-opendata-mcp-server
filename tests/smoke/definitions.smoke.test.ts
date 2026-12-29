@@ -51,7 +51,7 @@ type AdvertisedInput = {
 const UPSTREAM_TOOLS = allToolDefinitions.filter((tool) => tool.name !== listReference.name);
 
 /** Wording that offers a spelling only an input's preprocess accepts, never its advertised schema. */
-const PREPROCESS_ONLY_WORDING = /comma-separated|recid:|record URL|Trimmed/;
+const PREPROCESS_ONLY_WORDING = /comma-separated|recid:|record URL|Trimmed|[Tt]ypographic dashes/;
 
 type AdvertisedProperty = { type?: string; pattern?: string; description?: string };
 
@@ -177,6 +177,7 @@ describe('definition smoke test', () => {
 
   it('offers no input form the advertised schema refuses on an array or pattern field', () => {
     expect(offeredButRefused(allToolDefinitions)).toEqual([]);
+    expect(recordResource.params?.shape.recid.description).not.toMatch(PREPROCESS_ONLY_WORDING);
   });
 
   it('flags an array or pattern field described with a preprocess-only spelling, and nothing else', () => {

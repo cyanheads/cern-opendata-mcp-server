@@ -6,6 +6,8 @@
  * @module services/cern-opendata/vocabulary
  */
 
+import { normalizeDashes } from './typography.js';
+
 /** Filter parameters that carry a canonical vocabulary table. */
 export const VOCABULARY_PARAMS = [
   'type',
@@ -381,9 +383,9 @@ const ALIASES: Partial<Record<VocabularyParam, Record<string, string>>> = {
   availability: { 'on-demand': 'ondemand' },
 };
 
-/** The match key: the value lowercased with all whitespace removed. */
+/** Compare pasted dashes as hyphens only for lookup. Unknown spellings pass through. */
 function matchKey(value: string): string {
-  return value.toLowerCase().replace(/\s+/g, '');
+  return normalizeDashes(value).toLowerCase().replace(/\s+/g, '');
 }
 
 const TABLES = Object.fromEntries(
@@ -551,7 +553,8 @@ export const REFERENCE_TABLES: readonly ReferenceTable[] = [
   },
   {
     topic: 'identifiers',
-    summary: 'Identifier forms the tools accept, with their accepted spellings.',
+    summary:
+      'In cern_opendata_get_records, ids accept typographic dashes and minus signs as hyphens in record IDs, DOIs, CMS dataset paths and documentation slugs.',
     entries: [
       {
         value: 'recid',
@@ -586,7 +589,7 @@ export const REFERENCE_TABLES: readonly ReferenceTable[] = [
       {
         value: 'run period',
         meaning:
-          'cern_opendata_get_validated_runs accepts Run2012B or 2012B as run_period and ignores case, whitespace, hyphens and underscores. See topic run_periods.',
+          'cern_opendata_get_validated_runs accepts Run2012B or 2012B as run_period and ignores case, whitespace, hyphens and underscores, including typographic dashes and minus signs. See topic run_periods.',
       },
     ],
   },
@@ -599,14 +602,22 @@ export const REFERENCE_TABLES: readonly ReferenceTable[] = [
         value: 'muon tau',
         meaning: 'Every term must match (default operator AND).',
       },
-      { value: '"exact phrase"', meaning: 'Phrase match.' },
+      {
+        value: '"exact phrase"',
+        meaning:
+          'Phrase match. Paired curly quotes become straight quotes. In free text, typographic dashes and minus signs between letters or digits become hyphens. Straight-quoted text, escapes, field values and ranges keep their punctuation. applied_filters.query shows the query sent.',
+      },
       {
         value: 'muon \\(',
         meaning:
           'A backslash makes the next character literal; escape a lone parenthesis, bracket, brace or double quote this way.',
       },
       { value: 'a OR b, NOT a, (a OR b) c', meaning: 'Boolean operators and grouping.' },
-      { value: 'title:"..."', meaning: 'Match within the title.' },
+      {
+        value: 'title.tokens:"..."',
+        meaning: 'Find a word or phrase within the title (case-insensitive).',
+      },
+      { value: 'title:"..."', meaning: 'Match the complete title (case-sensitive).' },
       {
         value: 'doi:"10.7483/OPENDATA.CMS.YLIC.86ZZ"',
         meaning: 'DOI match; case-sensitive, and portal DOIs are stored uppercase.',
@@ -687,7 +698,7 @@ export const REFERENCE_TABLES: readonly ReferenceTable[] = [
   {
     topic: 'run_periods',
     summary:
-      'Static snapshot dated 2026-10-01 of the CMS run periods with validated-run lists and their variants. cern_opendata_get_validated_runs reads the live CMS-Validated-Runs collection, including periods added since this snapshot. Matching ignores case, whitespace, hyphens and underscores. A bare 2012B matches Run2012B. CMS trigger path records cover 2011-2016.',
+      'Static snapshot dated 2026-10-01 of the CMS run periods with validated-run lists and their variants. cern_opendata_get_validated_runs reads the live CMS-Validated-Runs collection, including periods added since this snapshot. Matching ignores case, whitespace, hyphens and underscores, including typographic dashes and minus signs. A bare 2012B matches Run2012B. CMS trigger path records cover 2011-2016.',
     entries: RUN_PERIOD_SNAPSHOT.map((snapshot) => ({
       value: snapshot.period,
       meaning: describeRunPeriod(snapshot),

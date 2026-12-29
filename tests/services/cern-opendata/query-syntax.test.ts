@@ -6,8 +6,11 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { findUnbalancedDelimiter } from '@/services/cern-opendata/query-syntax.js';
-import { expectLinearTime } from '../../fixtures/cpu-time.js';
+import { scanQuery } from '@/services/cern-opendata/query-syntax.js';
+import { normalizeDashes } from '@/services/cern-opendata/typography.js';
+import { cpuTimingOptions, expectLinearGrowth, expectLinearTime } from '../../fixtures/cpu-time.js';
+
+const findUnbalancedDelimiter = (query: string) => scanQuery(query).delimiter;
 
 describe('findUnbalancedDelimiter', () => {
   it.each([
@@ -61,8 +64,22 @@ describe('findUnbalancedDelimiter', () => {
     ['a run of [', (n) => '['.repeat(n)],
     ['quoted bounds inside a range with no closer', (n) => `[${' "x'.repeat(n / 3)}`],
     ['nested openers closed in order', (n) => `${'(['.repeat(n / 4)}${'])'.repeat(n / 4)}`],
-  ])('scans %s in time linear in its length', (_shape, make) => {
+  ])('scans %s in time linear in its length', cpuTimingOptions, (_shape, make) => {
     expectLinearTime(make, findUnbalancedDelimiter, { maxMs: 50 });
+  });
+
+  it.each<[string, (n: number) => string]>([
+    ['unclosed phrase', (n) => `“${'x'.repeat(n)}\ny`],
+    ['line breaks', (n) => '  \r\n'.repeat(n / 4)],
+    ['nested groups', (n) => '('.repeat(n / 2) + ')'.repeat(n / 2)],
+    ['pasted phrases', (n) => '“a–b” '.repeat(n / 6)],
+    ['unpaired quotes', (n) => '“'.repeat(n)],
+  ])('bounds scans of %s', cpuTimingOptions, (_shape, make) => {
+    expectLinearGrowth(make, scanQuery, { maxMs: 250 });
+  });
+
+  it('bounds dash normalization on long identifiers', cpuTimingOptions, () => {
+    expectLinearGrowth((n) => '−'.repeat(n), normalizeDashes, { maxMs: 150 });
   });
 });
 

@@ -208,6 +208,25 @@ describe('cern_opendata_list_reference format', () => {
     expect(text).toContain('| on demand |');
   });
 
+  it('offers pasted identifier spellings through the unpatterned ids input', async () => {
+    const result = await runToolContract(listReference, { topic: 'identifiers' });
+    for (const surface of [topicsOf(result)[0]?.summary, textOf(result)]) {
+      expect(surface).toMatch(/cern_opendata_get_records.*ids.*typographic dashes/);
+    }
+  });
+
+  it('distinguishes title phrases from complete titles on both surfaces', async () => {
+    const result = await runToolContract(listReference, { topic: 'query_syntax' });
+    for (const [value, meaning] of [
+      ['title.tokens:"..."', 'case-insensitive'],
+      ['title:"..."', 'case-sensitive'],
+    ] as const) {
+      const row = topicsOf(result)[0]?.entries.find((entry) => entry.value === value);
+      expect(row?.meaning).toContain(meaning);
+      expect(textOf(result)).toContain(`| ${value} | ${row?.meaning}`);
+    }
+  });
+
   it('escapes the characters the tables would misread in real entries', async () => {
     const result = await runToolContract(listReference, { topic: 'query_syntax' });
     const text = textOf(result);

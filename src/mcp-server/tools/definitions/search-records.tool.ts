@@ -27,10 +27,7 @@ import {
   toFacets,
   toSearchHit,
 } from '@/services/cern-opendata/normalize.js';
-import {
-  type DelimiterProblem,
-  findUnbalancedDelimiter,
-} from '@/services/cern-opendata/query-syntax.js';
+import { type DelimiterProblem, scanQuery } from '@/services/cern-opendata/query-syntax.js';
 import {
   countOf,
   fence,
@@ -435,7 +432,7 @@ export const searchRecords = tool('cern_opendata_search_records', {
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     query: blankAsUnset(z.string().max(500).optional()).describe(
-      'Verbatim OpenSearch query_string: AND between terms, double weight for title matches. Supports title:"…", recid:(1 OR 2), run_period:("Run2012B"); cern_opendata_list_reference topic query_syntax lists forms. Omit for filters alone.',
+      'OpenSearch query_string (AND, title boosted). Use title.tokens:"…" for title phrases. Paired curly quotes and word-joining dashes in free text normalize to ASCII. See applied_filters.query for the query sent and cern_opendata_list_reference topic query_syntax for forms.',
     ),
     type: vocabularyListInput('type', 7).describe(
       'Up to 7 types (OR): Dataset, Documentation, Environment, Software, Supplementaries, News, or Primary::Secondary (Dataset::Collision, Dataset::Simulated). Omit for all six primaries; Glossary is excluded.',
@@ -601,6 +598,7 @@ export const searchRecords = tool('cern_opendata_search_records', {
 
   async handler(input, ctx) {
     const typeDefaulted = input.type === undefined;
+    const scanned = input.query === undefined ? undefined : scanQuery(input.query);
     const sortDefaulted = input.sort === undefined;
     const sort = input.sort ?? (input.query === undefined ? 'mostrecent' : 'bestmatch');
     const year = composeRange(input.year_from, input.year_to);
@@ -627,7 +625,7 @@ export const searchRecords = tool('cern_opendata_search_records', {
     startListEnrichment(ctx, limit);
     ctx.enrich({
       applied_filters: definedOnly<AppliedFilters>({
-        query: input.query,
+        query: scanned?.query,
         type: sentType,
         type_defaulted: typeDefaulted,
         experiment: input.experiment,
@@ -685,7 +683,7 @@ export const searchRecords = tool('cern_opendata_search_records', {
         },
       );
     }
-    const delimiter = input.query === undefined ? undefined : findUnbalancedDelimiter(input.query);
+    const delimiter = scanned?.delimiter;
     if (delimiter) {
       throw ctx.fail('invalid_query', `The query was not sent: ${delimiterProblem(delimiter)}.`, {
         query: input.query,
@@ -696,7 +694,7 @@ export const searchRecords = tool('cern_opendata_search_records', {
     const service = getCernOpenDataService();
     const outcome = await service.search(
       definedOnly<SearchParams>({
-        q: input.query,
+        q: scanned?.query,
         type: sentType,
         experiment: sent('experiment'),
         collision_energy: sent('collision_energy'),
@@ -815,6 +813,11 @@ export const searchRecords = tool('cern_opendata_search_records', {
       if (!anyFilter && input.query !== undefined) {
         fragments.push(
           'No record matched the query; try fewer or broader terms, or call cern_opendata_list_reference with topic query_syntax for field forms.',
+        );
+      }
+      if (scanned?.hasTitle) {
+        fragments.push(
+          'Use title.tokens:"…" for a word or phrase within the title. Use title:"…" for the complete, case-sensitive title.',
         );
       }
     } else if (hits.length === 0) {
